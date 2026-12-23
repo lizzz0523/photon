@@ -1,0 +1,387 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{PhotonError, Result};
+
+pub const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Recipe {
+    pub schema_version: u32,
+    pub game: GameConfig,
+    pub engine: EngineConfig,
+    pub graphics: GraphicsConfig,
+    #[serde(default)]
+    pub prefix: PrefixConfig,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub process_overrides: ProcessOverrides,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct GameConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub exe: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub workdir: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct EngineConfig {
+    pub wine: String,
+    #[serde(default)]
+    pub sync: SyncMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncMode {
+    #[default]
+    Auto,
+    Msync,
+    Esync,
+    None,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct GraphicsConfig {
+    pub backend: GraphicsBackendKind,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub hud: bool,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GraphicsBackendKind {
+    Dxmt,
+    Builtin,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PrefixConfig {
+    #[serde(default)]
+    pub arch: PrefixArch,
+    #[serde(default)]
+    pub mode: PrefixMode,
+    #[serde(default = "default_true")]
+    pub headless_safe: bool,
+}
+
+impl Default for PrefixConfig {
+    fn default() -> Self {
+        Self {
+            arch: PrefixArch::default(),
+            mode: PrefixMode::default(),
+            headless_safe: default_true(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PrefixArch {
+    #[default]
+    Win64,
+    Wow64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PrefixMode {
+    #[default]
+    Exclusive,
+    Shared,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProcessOverrides {
+    #[serde(default)]
+    pub args: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub dll_overrides: BTreeMap<String, String>,
+}
+
+impl Recipe {
+    pub fn parse_toml(input: &str) -> Result<Self> {
+        let recipe: Self =
+            toml::from_str(input).map_err(|e| PhotonError::InvalidRecipe(e.to_string()))?;
+        recipe.validate()?;
+        Ok(recipe)
+    }
+
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let content = fs::read_to_string(path).map_err(|source| PhotonError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::parse_toml(&content)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(PhotonError::UnsupportedSchemaVersion {
+                expected: SCHEMA_VERSION,
+                actual: self.schema_version,
+            });
+        }
+
+        validate_game_id(&self.game.id)?;
+
+        if self.game.exe.trim().is_empty() {
+            return Err(PhotonError::InvalidRecipe(
+                "game.exe must not be empty".to_string(),
+            ));
+        }
+
+        if self.engine.wine.trim().is_empty() {
+            return Err(PhotonError::InvalidRecipe(
+                "engine.wine must not be empty".to_string(),
+            ));
+        }
+
+        if self.graphics.backend == GraphicsBackendKind::Dxmt {
+            let has_version = self
+                .graphics
+                .version
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty());
+            if !has_version {
+                return Err(PhotonError::InvalidRecipe(
+                    "graphics.version is required when graphics.backend = \"dxmt\"".to_string(),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+pub fn validate_game_id(id: &str) -> Result<()> {
+    let valid_len = !id.is_empty() && id.len() <= 64;
+    let valid_chars = id
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
+    let safe_dots = !id.starts_with('.') && !id.contains("..");
+
+    if valid_len && valid_chars && safe_dots {
+        Ok(())
+    } else {
+        Err(PhotonError::InvalidGameId(id.to_string()))
+    }
+}
+
+/// Merge base Wine DLL overrides with an optional user `WINEDLLOVERRIDES` string.
+///
+/// Supports semicolon-separated entries and comma-separated DLL lists
+/// (e.g. `d3d11,d3d10core,dxgi=n,b`). User entries override base entries per DLL.
+/// Output is deterministically sorted by DLL name via `BTreeMap`.
+pub fn merge_dll_overrides(base: &[(&str, &str)], user_override: Option<&str>) -> String {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+
+    for (dll, mode) in base {
+        let dll = dll.trim();
+        let mode = mode.trim();
+        if !dll.is_empty() && !mode.is_empty() {
+            map.insert(dll.to_string(), mode.to_string());
+        }
+    }
+
+    if let Some(raw) = user_override {
+        for segment in raw.split(';') {
+            let segment = segment.trim();
+            if segment.is_empty() {
+                continue;
+            }
+            if let Some((dll_list, mode)) = segment.split_once('=') {
+                let mode = mode.trim();
+                for dll in dll_list.split(',') {
+                    let dll = dll.trim();
+                    if !dll.is_empty() {
+                        map.insert(dll.to_string(), mode.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    map.into_iter()
+        .map(|(dll, mode)| format!("{dll}={mode}"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_full_valid_v1_recipe() {
+        let toml = r#"
+schema_version = 1
+
+[game]
+id = "superposition"
+name = "Unigine Superposition"
+exe = "C:\\Program Files\\Unigine\\Superposition\\bin\\superposition.exe"
+args = ["-mode", "dx11"]
+workdir = "C:\\Program Files\\Unigine\\Superposition\\bin"
+
+[engine]
+wine = "wine-staging-11.23"
+sync = "msync"
+
+[graphics]
+backend = "dxmt"
+version = "v0.81"
+hud = true
+
+[prefix]
+arch = "wow64"
+mode = "shared"
+headless_safe = false
+
+[env]
+WINEDLLOVERRIDES = "d3dcompiler_47=n,b"
+
+[process_overrides.args]
+"steamwebhelper.exe" = ["-no-cef-sandbox"]
+
+[process_overrides.dll_overrides]
+"launcher.exe" = "d3d11=b"
+"#;
+
+        let recipe = Recipe::parse_toml(toml).expect("valid recipe");
+        assert_eq!(recipe.schema_version, 1);
+        assert_eq!(recipe.game.id, "superposition");
+        assert_eq!(recipe.engine.sync, SyncMode::Msync);
+        assert_eq!(recipe.graphics.backend, GraphicsBackendKind::Dxmt);
+        assert_eq!(recipe.graphics.version.as_deref(), Some("v0.81"));
+        assert!(recipe.graphics.hud);
+        assert_eq!(recipe.prefix.arch, PrefixArch::Wow64);
+        assert_eq!(recipe.prefix.mode, PrefixMode::Shared);
+        assert!(!recipe.prefix.headless_safe);
+        assert_eq!(
+            recipe.env.get("WINEDLLOVERRIDES").map(String::as_str),
+            Some("d3dcompiler_47=n,b")
+        );
+    }
+
+    #[test]
+    fn parses_minimal_builtin_recipe_with_defaults() {
+        let toml = r#"
+schema_version = 1
+
+[game]
+id = "hello_1.0-test"
+exe = "cmd.exe"
+
+[engine]
+wine = "wine-staging-11.23"
+
+[graphics]
+backend = "builtin"
+"#;
+
+        let recipe = Recipe::parse_toml(toml).expect("valid minimal recipe");
+        assert_eq!(recipe.engine.sync, SyncMode::Auto);
+        assert!(!recipe.graphics.hud);
+        assert_eq!(recipe.graphics.version, None);
+        assert_eq!(recipe.prefix.arch, PrefixArch::Win64);
+        assert_eq!(recipe.prefix.mode, PrefixMode::Exclusive);
+        assert!(recipe.prefix.headless_safe);
+        assert!(recipe.game.args.is_empty());
+        assert!(recipe.env.is_empty());
+    }
+
+    #[test]
+    fn rejects_unsupported_schema_version() {
+        let toml = r#"
+schema_version = 2
+
+[game]
+id = "demo"
+exe = "demo.exe"
+
+[engine]
+wine = "wine-staging-11.23"
+
+[graphics]
+backend = "builtin"
+"#;
+        let err = Recipe::parse_toml(toml).expect_err("should reject schema v2");
+        assert!(matches!(
+            err,
+            PhotonError::UnsupportedSchemaVersion {
+                expected: 1,
+                actual: 2
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_game_ids() {
+        for bad in ["", "../etc", ".hidden", "BadCase", "a..b", "with space"] {
+            let err = validate_game_id(bad).expect_err("should reject invalid id");
+            assert!(
+                matches!(err, PhotonError::InvalidGameId(_)),
+                "expected InvalidGameId for {bad:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_dxmt_without_version() {
+        let toml = r#"
+schema_version = 1
+
+[game]
+id = "demo"
+exe = "demo.exe"
+
+[engine]
+wine = "wine-staging-11.23"
+
+[graphics]
+backend = "dxmt"
+"#;
+        let err = Recipe::parse_toml(toml).expect_err("dxmt requires version");
+        assert!(matches!(err, PhotonError::InvalidRecipe(_)));
+    }
+
+    #[test]
+    fn merges_dll_overrides_deterministically() {
+        let base = [
+            ("d3d11", "n,b"),
+            ("dxgi", "n,b"),
+            ("winemenubuilder.exe", "d"),
+        ];
+        let merged = merge_dll_overrides(
+            &base,
+            Some(" ; d3d11,d3d10core=b ; d3dcompiler_47=n,b ; ; "),
+        );
+        assert_eq!(
+            merged,
+            "d3d10core=b;d3d11=b;d3dcompiler_47=n,b;dxgi=n,b;winemenubuilder.exe=d"
+        );
+    }
+
+    #[test]
+    fn merge_dll_overrides_handles_none_user_value() {
+        let base = [("dxgi", "n,b"), ("d3d11", "n,b")];
+        assert_eq!(merge_dll_overrides(&base, None), "d3d11=n,b;dxgi=n,b");
+    }
+}
