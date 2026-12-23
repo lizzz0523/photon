@@ -42,7 +42,4 @@ pub enum PhotonError {
 
     #[error("command failed ({cmd}): {details}")]
     CommandFailed { cmd: String, details: String },
-
-    #[error("command not yet implemented: {0}")]
-    NotImplemented(&'static str),
 }

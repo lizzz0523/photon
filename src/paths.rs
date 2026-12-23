@@ -2,6 +2,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use tracing::warn;
+
 use crate::error::{PhotonError, Result};
 
 const TM_EXCLUDE_ATTR: &str = "com.apple.metadata:com_apple_backup_excludeItem";
@@ -29,13 +31,23 @@ impl PhotonPaths {
         let xdg_cache = env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
         let home = env::var_os("HOME").map(PathBuf::from);
 
-        Self::resolve_from_env(
+        let paths = Self::resolve_from_env(
             photon_home.as_deref(),
             xdg_config.as_deref(),
             xdg_data.as_deref(),
             xdg_cache.as_deref(),
             home.as_deref(),
-        )
+        )?;
+
+        Ok(Self {
+            mode: match paths.mode {
+                PathMode::PhotonHome(p) => PathMode::PhotonHome(absolutize_if_relative(&p)?),
+                PathMode::Xdg => PathMode::Xdg,
+            },
+            config_dir: absolutize_if_relative(&paths.config_dir)?,
+            data_dir: absolutize_if_relative(&paths.data_dir)?,
+            cache_dir: absolutize_if_relative(&paths.cache_dir)?,
+        })
     }
 
     pub fn resolve_from_env(
@@ -169,28 +181,44 @@ impl PhotonPaths {
 
 #[cfg(target_os = "macos")]
 pub fn apply_tm_exclusion(path: &Path) -> Result<()> {
-    let output = std::process::Command::new("/usr/bin/xattr")
+    let output = match std::process::Command::new("/usr/bin/xattr")
         .args(["-w", TM_EXCLUDE_ATTR, TM_EXCLUDE_PLIST])
         .arg(path)
         .output()
-        .map_err(|source| PhotonError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    {
+        Ok(out) => out,
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "failed to invoke /usr/bin/xattr for Time Machine exclusion");
+            return Ok(());
+        }
+    };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(PhotonError::CommandFailed {
-            cmd: format!("/usr/bin/xattr -w {TM_EXCLUDE_ATTR} ... {}", path.display()),
-            details: if stderr.is_empty() {
-                format!("exit status {}", output.status)
-            } else {
-                stderr
-            },
-        });
+        let detail = if stderr.is_empty() {
+            format!("{}", output.status)
+        } else {
+            stderr
+        };
+        warn!(
+            path = %path.display(),
+            detail = %detail,
+            "filesystem rejected Time Machine exclusion xattr; continuing"
+        );
     }
 
     Ok(())
+}
+
+pub fn absolutize_if_relative(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        std::path::absolute(path).map_err(|source| PhotonError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -279,6 +307,46 @@ mod tests {
         let err = PhotonPaths::resolve_from_env(None, None, None, None, None)
             .expect_err("resolve should fail");
         assert!(matches!(err, PhotonError::MissingHomeDir));
+    }
+
+    #[test]
+    fn empty_xdg_vars_fall_back_to_home() {
+        let paths = PhotonPaths::resolve_from_env(
+            None,
+            Some(Path::new("")),
+            Some(Path::new("")),
+            Some(Path::new("")),
+            Some(Path::new("/Users/example")),
+        )
+        .expect("resolve should succeed");
+
+        assert_eq!(paths.mode, PathMode::Xdg);
+        assert_eq!(
+            paths.config_dir,
+            PathBuf::from("/Users/example/.config/photon")
+        );
+        assert_eq!(
+            paths.data_dir,
+            PathBuf::from("/Users/example/.local/share/photon")
+        );
+        assert_eq!(
+            paths.cache_dir,
+            PathBuf::from("/Users/example/.cache/photon")
+        );
+    }
+
+    #[test]
+    fn absolutize_if_relative_converts_relative_paths() {
+        let rel = Path::new("./photon-rel-test");
+        let abs = absolutize_if_relative(rel).expect("absolutize should succeed");
+        assert!(abs.is_absolute());
+        assert!(abs.ends_with("photon-rel-test"));
+
+        let already = Path::new("/tmp/already-abs");
+        assert_eq!(
+            absolutize_if_relative(already).expect("abs"),
+            PathBuf::from("/tmp/already-abs")
+        );
     }
 
     #[cfg(target_os = "macos")]

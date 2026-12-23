@@ -4,6 +4,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::engine::{ENGINE_MANIFEST, load_dxmt_engine, load_wine_engine};
 use crate::paths::PhotonPaths;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,22 +58,17 @@ impl DoctorReport {
 pub fn run_doctor(paths: &PhotonPaths) -> DoctorReport {
     let mut checks = Vec::new();
 
-    // 1. Host OS & CPU arch
     checks.push(CheckItem {
         name: "host",
         status: CheckStatus::Pass,
         detail: format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
     });
 
-    // 2. Rosetta 2 check on macOS aarch64
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         checks.push(check_rosetta());
     }
 
-    // 3. APFS CoW + symlink-safe probe (cp -c -P -R)
     checks.push(probe_apfs_cow(&paths.data_dir));
-
-    // 4. Local engine directories check
     checks.push(check_engines(paths));
 
     DoctorReport { checks }
@@ -172,7 +168,8 @@ pub fn probe_apfs_cow(target_data_dir: &Path) -> CheckItem {
         };
     }
 
-    if let Err(err) = fs::write(src.join("sample.bin"), b"photon-cow-probe") {
+    let sample_bytes = b"photon-cow-probe";
+    if let Err(err) = fs::write(src.join("sample.bin"), sample_bytes) {
         return CheckItem {
             name: "apfs_cow",
             status: CheckStatus::Warn,
@@ -189,7 +186,7 @@ pub fn probe_apfs_cow(target_data_dir: &Path) -> CheckItem {
         };
     }
 
-    let output = Command::new("cp")
+    let output = Command::new("/bin/cp")
         .args(["-c", "-P", "-R"])
         .arg(&src)
         .arg(&dst)
@@ -197,17 +194,29 @@ pub fn probe_apfs_cow(target_data_dir: &Path) -> CheckItem {
 
     match output {
         Ok(out) if out.status.success() => {
+            let copied_sample = fs::read(dst.join("sample.bin")).unwrap_or_default();
+            if copied_sample != sample_bytes {
+                return CheckItem {
+                    name: "apfs_cow",
+                    status: CheckStatus::Fail,
+                    detail: "/bin/cp -c -P -R did not preserve sample.bin contents".to_string(),
+                };
+            }
+
             #[cfg(unix)]
             {
                 let copied_link = dst.join("z:");
-                let is_symlink = fs::symlink_metadata(&copied_link)
+                let link_ok = fs::symlink_metadata(&copied_link)
                     .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false);
-                if !is_symlink {
+                    .unwrap_or(false)
+                    && fs::read_link(&copied_link)
+                        .map(|t| t == Path::new("/"))
+                        .unwrap_or(false);
+                if !link_ok {
                     return CheckItem {
                         name: "apfs_cow",
                         status: CheckStatus::Fail,
-                        detail: "cp -c -P -R did not preserve symlink semantics".to_string(),
+                        detail: "/bin/cp -c -P -R did not preserve symlink target -> /".to_string(),
                     };
                 }
             }
@@ -216,7 +225,7 @@ pub fn probe_apfs_cow(target_data_dir: &Path) -> CheckItem {
                 name: "apfs_cow",
                 status: CheckStatus::Pass,
                 detail: format!(
-                    "cp -c -P -R clone + symlink preservation verified on {}",
+                    "/bin/cp -c -P -R clone + symlink preservation verified on {}",
                     anchor.display()
                 ),
             }
@@ -230,7 +239,7 @@ pub fn probe_apfs_cow(target_data_dir: &Path) -> CheckItem {
                     "APFS CoW unavailable on {} ({}); non-APFS volume will require full copy fallback",
                     anchor.display(),
                     if stderr.is_empty() {
-                        format!("exit {}", out.status)
+                        format!("{}", out.status)
                     } else {
                         stderr
                     }
@@ -240,40 +249,95 @@ pub fn probe_apfs_cow(target_data_dir: &Path) -> CheckItem {
         Err(err) => CheckItem {
             name: "apfs_cow",
             status: CheckStatus::Warn,
-            detail: format!("failed to invoke cp -c -P -R: {err}"),
+            detail: format!("failed to invoke /bin/cp -c -P -R: {err}"),
         },
     }
 }
 
-fn count_subdirs(dir: &Path) -> usize {
-    fs::read_dir(dir)
-        .ok()
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
-                .count()
-        })
-        .unwrap_or(0)
+fn dir_ids(dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    ids.sort();
+    ids
 }
 
-fn check_engines(paths: &PhotonPaths) -> CheckItem {
-    let wine_count = count_subdirs(&paths.engines_wine_dir());
-    let dxmt_count = count_subdirs(&paths.engines_dxmt_dir());
+pub fn check_engines(paths: &PhotonPaths) -> CheckItem {
+    let wine_ids = dir_ids(&paths.engines_wine_dir());
+    let dxmt_ids = dir_ids(&paths.engines_dxmt_dir());
 
-    if wine_count > 0 || dxmt_count > 0 {
-        CheckItem {
-            name: "engines",
-            status: CheckStatus::Pass,
-            detail: format!("{wine_count} wine, {dxmt_count} dxmt registered"),
-        }
-    } else {
-        CheckItem {
+    if wine_ids.is_empty() && dxmt_ids.is_empty() {
+        return CheckItem {
             name: "engines",
             status: CheckStatus::Warn,
             detail: format!(
                 "no engines registered yet (0 wine, 0 dxmt under {})",
                 paths.engines_dir().display()
+            ),
+        };
+    }
+
+    let mut issues = Vec::new();
+    for id in &wine_ids {
+        match load_wine_engine(paths, id) {
+            Ok(w) => {
+                if !w.wine_bin_path(paths).is_file() {
+                    issues.push(format!("wine:{id} missing {}", w.wine_bin));
+                }
+                if !w.wineserver_bin_path(paths).is_file() {
+                    issues.push(format!("wine:{id} missing {}", w.wineserver_bin));
+                }
+            }
+            Err(err) => {
+                let manifest = paths.engines_wine_dir().join(id).join(ENGINE_MANIFEST);
+                if manifest.is_file() {
+                    issues.push(format!("wine:{id} invalid manifest ({err})"));
+                } else {
+                    issues.push(format!("wine:{id} missing {ENGINE_MANIFEST}"));
+                }
+            }
+        }
+    }
+
+    for id in &dxmt_ids {
+        match load_dxmt_engine(paths, id) {
+            Ok(d) => {
+                let root = d.root_path(paths);
+                if !root.join("x86_64-unix").is_dir() || !root.join("x86_64-windows").is_dir() {
+                    issues.push(format!("dxmt:{id} missing x86_64-unix/x86_64-windows"));
+                }
+            }
+            Err(err) => {
+                issues.push(format!("dxmt:{id} invalid manifest ({err})"));
+            }
+        }
+    }
+
+    if issues.is_empty() {
+        CheckItem {
+            name: "engines",
+            status: CheckStatus::Pass,
+            detail: format!(
+                "{} wine, {} dxmt registered and verified",
+                wine_ids.len(),
+                dxmt_ids.len()
+            ),
+        }
+    } else {
+        CheckItem {
+            name: "engines",
+            status: CheckStatus::Fail,
+            detail: format!(
+                "{} wine, {} dxmt registered with issues: {}",
+                wine_ids.len(),
+                dxmt_ids.len(),
+                issues.join("; ")
             ),
         }
     }
@@ -282,6 +346,7 @@ fn check_engines(paths: &PhotonPaths) -> CheckItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::{EngineKind, WineEngine, write_toml_file};
     use tempfile::TempDir;
 
     #[cfg(target_os = "macos")]
@@ -293,35 +358,81 @@ mod tests {
         let item = probe_apfs_cow(&missing_data);
         assert_eq!(item.status, CheckStatus::Pass, "detail: {}", item.detail);
 
-        // Neither the missing data_dir nor any probe dir should remain.
         assert!(!missing_data.exists());
         let leftover: Vec<_> = fs::read_dir(tmp.path())
             .expect("read temp dir")
             .filter_map(Result::ok)
             .collect();
-        assert!(leftover.is_empty(), "expected no leftover files, found {leftover:?}");
+        assert!(
+            leftover.is_empty(),
+            "expected no leftover files, found {leftover:?}"
+        );
     }
 
     #[test]
-    fn report_render_and_failure_detection() {
-        let report = DoctorReport {
-            checks: vec![
-                CheckItem {
-                    name: "a",
-                    status: CheckStatus::Pass,
-                    detail: "ok".to_string(),
-                },
-                CheckItem {
-                    name: "b",
-                    status: CheckStatus::Warn,
-                    detail: "careful".to_string(),
-                },
-            ],
-        };
-        assert!(!report.has_failures());
+    fn check_engines_detects_valid_and_broken_manifests() {
+        let tmp = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(tmp.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+
+        assert_eq!(check_engines(&paths).status, CheckStatus::Warn);
+
+        let wine_dir = paths.engines_wine_dir().join("good-wine");
+        fs::create_dir_all(wine_dir.join("bin")).unwrap();
+        fs::write(wine_dir.join("bin/wine"), b"").unwrap();
+        fs::write(wine_dir.join("bin/wineserver"), b"").unwrap();
+        write_toml_file(
+            &wine_dir.join(ENGINE_MANIFEST),
+            &WineEngine {
+                id: "good-wine".to_string(),
+                kind: EngineKind::Wine,
+                version: "1.0".to_string(),
+                root: ".".to_string(),
+                wine_bin: "bin/wine".to_string(),
+                wineserver_bin: "bin/wineserver".to_string(),
+                supports_msync: false,
+                supports_esync: false,
+                supports_dxmt_metal_view: false,
+                supports_wow64: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(check_engines(&paths).status, CheckStatus::Pass);
+
+        // Broken wine entry (missing wineserver)
+        let bad_dir = paths.engines_wine_dir().join("bad-wine");
+        fs::create_dir_all(bad_dir.join("bin")).unwrap();
+        fs::write(bad_dir.join("bin/wine"), b"").unwrap();
+        write_toml_file(
+            &bad_dir.join(ENGINE_MANIFEST),
+            &WineEngine {
+                id: "bad-wine".to_string(),
+                kind: EngineKind::Wine,
+                version: "1.0".to_string(),
+                root: ".".to_string(),
+                wine_bin: "bin/wine".to_string(),
+                wineserver_bin: "bin/wineserver".to_string(),
+                supports_msync: false,
+                supports_esync: false,
+                supports_dxmt_metal_view: false,
+                supports_wow64: false,
+            },
+        )
+        .unwrap();
+        let broken = check_engines(&paths);
+        assert_eq!(broken.status, CheckStatus::Fail);
+        assert!(broken.detail.contains("bad-wine"));
+    }
+
+    #[test]
+    fn report_render_and_run_doctor_smoke() {
+        let tmp = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(tmp.path()), None, None, None, None).unwrap();
+        let report = run_doctor(&paths);
         let rendered = report.render();
-        assert!(rendered.contains("[PASS] a: ok"));
-        assert!(rendered.contains("[WARN] b: careful"));
+        assert!(rendered.contains("host:"));
+        assert!(rendered.contains("apfs_cow:"));
+        assert!(rendered.contains("engines:"));
 
         let failing = DoctorReport {
             checks: vec![CheckItem {

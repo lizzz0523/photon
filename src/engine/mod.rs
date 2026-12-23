@@ -1,22 +1,25 @@
 pub mod overlay;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::error::{PhotonError, Result};
 use crate::paths::PhotonPaths;
+use crate::recipe::validate_id;
 
 pub const ENGINE_MANIFEST: &str = "engine.toml";
 
-pub const DXMT_REQUIRED_MACDRV_SYMBOLS: [&[u8]; 4] = [
-    b"macdrv_functions",
-    b"macdrv_view_create_metal_view",
-    b"macdrv_view_get_metal_layer",
-    b"macdrv_view_release_metal_view",
+pub const DXMT_REQUIRED_MACDRV_SYMBOLS: [&str; 4] = [
+    "macdrv_functions",
+    "macdrv_view_create_metal_view",
+    "macdrv_view_get_metal_layer",
+    "macdrv_view_release_metal_view",
 ];
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -100,22 +103,20 @@ pub fn join_rel(base: &Path, rel: &str) -> PathBuf {
     }
 }
 
-/// Shared safe identifier validator for both game IDs and engine IDs.
-pub fn validate_id(id: &str) -> bool {
-    let valid_len = !id.is_empty() && id.len() <= 64;
-    let valid_chars = id
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
-    let safe_dots = !id.starts_with('.') && !id.contains("..");
-    valid_len && valid_chars && safe_dots
-}
-
 pub fn validate_engine_id(id: &str) -> Result<()> {
     if validate_id(id) {
         Ok(())
     } else {
         Err(PhotonError::InvalidEngineId(id.to_string()))
     }
+}
+
+/// Generate a collision-free staging path within `parent` using PID + monotonic counter.
+pub fn unique_staging_path(parent: &Path, label: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    parent.join(format!(".{label}.staging-{pid}-{seq}"))
 }
 
 /// APFS Copy-on-Write clone using `/bin/cp -c -P -R` (NEVER `-r`, which follows symlinks
@@ -143,8 +144,8 @@ pub fn cow_clone_dir(src: &Path, dst: &Path) -> Result<()> {
         "APFS CoW clone (cp -c -P -R) failed; falling back to cp -P -R"
     );
 
-    if dst.exists() {
-        let _ = fs::remove_dir_all(dst);
+    if dst.exists() || fs::symlink_metadata(dst).is_ok() {
+        remove_dir_force(dst)?;
     }
 
     let fallback = Command::new("/bin/cp")
@@ -159,10 +160,13 @@ pub fn cow_clone_dir(src: &Path, dst: &Path) -> Result<()> {
 
     if !fallback.status.success() {
         let fb_err = String::from_utf8_lossy(&fallback.stderr).trim().to_string();
+        if dst.exists() || fs::symlink_metadata(dst).is_ok() {
+            let _ = remove_dir_force(dst);
+        }
         return Err(PhotonError::CommandFailed {
             cmd: format!("/bin/cp -P -R {} {}", src.display(), dst.display()),
             details: if fb_err.is_empty() {
-                format!("exit status {}", fallback.status)
+                format!("{}", fallback.status)
             } else {
                 fb_err
             },
@@ -228,6 +232,68 @@ pub fn make_writable_no_follow(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Recursively strip write bits (preserving read/exec bits) without following symlinks.
+pub fn set_readonly_no_follow(root: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(root).map_err(|source| PhotonError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+
+    if meta.is_dir() {
+        let entries = fs::read_dir(root).map_err(|source| PhotonError::Io {
+            path: root.to_path_buf(),
+            source,
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|source| PhotonError::Io {
+                path: root.to_path_buf(),
+                source,
+            })?;
+            set_readonly_no_follow(&entry.path())?;
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        let readonly_mode = mode & !0o222;
+        if readonly_mode != mode {
+            let mut perms = meta.permissions();
+            perms.set_mode(readonly_mode);
+            fs::set_permissions(root, perms).map_err(|source| PhotonError::Io {
+                path: root.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Force-remove a directory tree (restoring owner write bits first without following symlinks).
+pub fn remove_dir_force(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(|source| PhotonError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() || meta.is_file() {
+        return fs::remove_file(path).map_err(|source| PhotonError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+
+    make_writable_no_follow(path)?;
+    fs::remove_dir_all(path).map_err(|source| PhotonError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
 /// Discover the relative path of `WINE_ROOT` inside `engine_dir`.
 ///
 /// Supports:
@@ -236,11 +302,7 @@ pub fn make_writable_no_follow(root: &Path) -> Result<()> {
 /// - `<dir>/Contents/Resources/wine/bin/wine`
 /// - `<dir>/*.app/Contents/Resources/wine/bin/wine`
 pub fn discover_wine_root(engine_dir: &Path) -> Result<String> {
-    let direct_candidates = [
-        ".",
-        "wswine.bundle",
-        "Contents/Resources/wine",
-    ];
+    let direct_candidates = [".", "wswine.bundle", "Contents/Resources/wine"];
 
     for rel in direct_candidates {
         if join_rel(engine_dir, rel).join("bin/wine").is_file() {
@@ -286,6 +348,115 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// Parse symbol names from `nm` output (`<addr> <type> <name>` or `<type> <name>`).
+/// Strips a single leading `_` (Mach-O C symbol prefix).
+pub fn parse_nm_symbols(output: &str) -> HashSet<String> {
+    let mut symbols = HashSet::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.ends_with(':') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let first = match parts.next() {
+            Some(s) => s,
+            None => continue,
+        };
+        let second = match parts.next() {
+            Some(s) => s,
+            None => continue,
+        };
+        // Format is either `<addr> <type> <name>` or `U <name>` / `<type> <name>`.
+        // Skip undefined (`U`/`u`) symbols so imported references never count as exported.
+        let sym = if let Some(third) = parts.next() {
+            if second.len() == 1 && !second.eq_ignore_ascii_case("u") {
+                third
+            } else {
+                continue;
+            }
+        } else if first.len() == 1 && !first.eq_ignore_ascii_case("u") {
+            second
+        } else {
+            continue;
+        };
+
+        let normalized = sym.strip_prefix('_').unwrap_or(sym);
+        if !normalized.is_empty() {
+            symbols.insert(normalized.to_string());
+        }
+    }
+    symbols
+}
+
+enum BinaryProbe {
+    MachOSymbols(HashSet<String>),
+    RawBytes(Vec<u8>),
+    Missing,
+}
+
+fn probe_binary(path: &Path) -> BinaryProbe {
+    if !path.is_file() {
+        warn!(path = %path.display(), "expected Wine binary not found during capability probe");
+        return BinaryProbe::Missing;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("/usr/bin/nm").args(["-gU"]).arg(path).output()
+            && out.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut syms = parse_nm_symbols(&stdout);
+            if let Ok(all_out) = Command::new("/usr/bin/nm").arg(path).output()
+                && all_out.status.success()
+            {
+                syms.extend(parse_nm_symbols(&String::from_utf8_lossy(&all_out.stdout)));
+            }
+            return BinaryProbe::MachOSymbols(syms);
+        }
+    }
+
+    match fs::read(path) {
+        Ok(bytes) => BinaryProbe::RawBytes(bytes),
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "failed to read Wine binary during capability probe");
+            BinaryProbe::Missing
+        }
+    }
+}
+
+fn probe_has_symbol(probe: &BinaryProbe, symbol: &str) -> bool {
+    match probe {
+        BinaryProbe::MachOSymbols(syms) => syms.contains(symbol),
+        BinaryProbe::RawBytes(bytes) => contains_bytes(bytes, symbol.as_bytes()),
+        BinaryProbe::Missing => false,
+    }
+}
+
+fn probe_has_string_marker(path: &Path, probe: &BinaryProbe, markers: &[&[u8]]) -> bool {
+    match probe {
+        BinaryProbe::RawBytes(bytes) => markers.iter().any(|m| contains_bytes(bytes, m)),
+        BinaryProbe::MachOSymbols(syms) => {
+            // Check exact symbol match first; for env var strings like WINEMSYNC/WINEESYNC,
+            // inspect binary bytes directly since string literals are not in the nm symbol table.
+            if markers.iter().any(|m| {
+                let s = String::from_utf8_lossy(m);
+                syms.contains(s.as_ref())
+            }) {
+                return true;
+            }
+            match fs::read(path) {
+                Ok(bytes) => markers.iter().any(|m| contains_bytes(&bytes, m)),
+                Err(err) => {
+                    warn!(path = %path.display(), error = %err, "failed to read binary for marker check");
+                    false
+                }
+            }
+        }
+        BinaryProbe::Missing => false,
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WineCapabilities {
     pub supports_msync: bool,
@@ -294,23 +465,30 @@ pub struct WineCapabilities {
     pub supports_wow64: bool,
 }
 
-/// Probe Wine capabilities directly from binary bytes (binary-safe, sandbox-safe).
+/// Probe Wine capabilities using Mach-O `nm` symbol table inspection (with non-Mach-O byte fallback).
 pub fn probe_wine_capabilities(wine_root: &Path) -> WineCapabilities {
-    let ntdll = fs::read(wine_root.join("lib/wine/x86_64-unix/ntdll.so")).unwrap_or_default();
-    let wineserver = fs::read(wine_root.join("bin/wineserver")).unwrap_or_default();
-    let winemac = fs::read(wine_root.join("lib/wine/x86_64-unix/winemac.so")).unwrap_or_default();
+    let ntdll_path = wine_root.join("lib/wine/x86_64-unix/ntdll.so");
+    let wineserver_path = wine_root.join("bin/wineserver");
+    let winemac_path = wine_root.join("lib/wine/x86_64-unix/winemac.so");
 
-    let msync_needles: [&[u8]; 3] = [b"WINEMSYNC", b"msync_init", b"msync: up and running"];
-    let supports_msync = msync_needles
-        .iter()
-        .any(|n| contains_bytes(&ntdll, n) || contains_bytes(&wineserver, n));
+    let ntdll = probe_binary(&ntdll_path);
+    let wineserver = probe_binary(&wineserver_path);
+    let winemac = probe_binary(&winemac_path);
 
-    let supports_esync =
-        contains_bytes(&ntdll, b"WINEESYNC") || contains_bytes(&wineserver, b"WINEESYNC");
+    let msync_markers: [&[u8]; 3] = [b"WINEMSYNC", b"msync_init", b"msync: up and running"];
+    let supports_msync = probe_has_string_marker(&ntdll_path, &ntdll, &msync_markers)
+        || probe_has_string_marker(&wineserver_path, &wineserver, &msync_markers);
 
-    let supports_dxmt_metal_view = DXMT_REQUIRED_MACDRV_SYMBOLS
-        .iter()
-        .all(|sym| contains_bytes(&winemac, sym));
+    let esync_markers: [&[u8]; 1] = [b"WINEESYNC"];
+    let supports_esync = probe_has_string_marker(&ntdll_path, &ntdll, &esync_markers)
+        || probe_has_string_marker(&wineserver_path, &wineserver, &esync_markers);
+
+    // `_macdrv_functions` is an exported Mach-O symbol; the 3 `macdrv_view_*` entry points
+    // may be stripped from `nm` in release builds (stored only in `macdrv_functions` metadata/bytes).
+    let supports_dxmt_metal_view = probe_has_symbol(&winemac, "macdrv_functions")
+        && DXMT_REQUIRED_MACDRV_SYMBOLS[1..]
+            .iter()
+            .all(|sym| probe_has_string_marker(&winemac_path, &winemac, &[sym.as_bytes()]));
 
     let supports_wow64 = wine_root.join("lib/wine/i386-windows").is_dir();
 
@@ -320,6 +498,21 @@ pub fn probe_wine_capabilities(wine_root: &Path) -> WineCapabilities {
         supports_dxmt_metal_view,
         supports_wow64,
     }
+}
+
+fn dir_has_file_with_ext(dir: &Path, ext: &str) -> bool {
+    fs::read_dir(dir)
+        .ok()
+        .map(|entries| {
+            entries.filter_map(std::result::Result::ok).any(|e| {
+                let p = e.path();
+                p.is_file()
+                    && p.extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| x.eq_ignore_ascii_case(ext))
+            })
+        })
+        .unwrap_or(false)
 }
 
 fn discover_dxmt_root(engine_dir: &Path) -> Result<String> {
@@ -335,7 +528,8 @@ fn discover_dxmt_root(engine_dir: &Path) -> Result<String> {
             .collect();
         dirs.sort();
         for dir in dirs {
-            if dir.join("x86_64-unix").is_dir() && dir.join("x86_64-windows").is_dir()
+            if dir.join("x86_64-unix").is_dir()
+                && dir.join("x86_64-windows").is_dir()
                 && let Ok(rel) = dir.strip_prefix(engine_dir)
             {
                 return Ok(rel.to_string_lossy().to_string());
@@ -364,7 +558,8 @@ pub fn register_wine(paths: &PhotonPaths, id: &str, source_path: &Path) -> Resul
     validate_engine_id(id)?;
     paths.ensure_dirs()?;
 
-    let dst = paths.engines_wine_dir().join(id);
+    let wine_pool = paths.engines_wine_dir();
+    let dst = wine_pool.join(id);
     if dst.exists() {
         return Err(PhotonError::EngineAlreadyExists {
             kind: "wine".to_string(),
@@ -379,41 +574,65 @@ pub fn register_wine(paths: &PhotonPaths, id: &str, source_path: &Path) -> Resul
         });
     }
 
-    cow_clone_dir(source_path, &dst)?;
-    strip_quarantine(&dst);
+    let staging = unique_staging_path(&wine_pool, id);
+    cow_clone_dir(source_path, &staging)?;
 
-    let root = match discover_wine_root(&dst) {
-        Ok(r) => r,
-        Err(err) => {
-            let _ = fs::remove_dir_all(&dst);
-            return Err(err);
+    let result = (|| -> Result<WineEngine> {
+        make_writable_no_follow(&staging)?;
+        strip_quarantine(&staging);
+
+        let root = discover_wine_root(&staging)?;
+        let wine_root = join_rel(&staging, &root);
+        let wineserver_path = wine_root.join("bin/wineserver");
+        if !wineserver_path.is_file() {
+            return Err(PhotonError::InvalidRecipe(format!(
+                "missing required bin/wineserver inside {}",
+                wine_root.display()
+            )));
         }
-    };
 
-    let wine_root = join_rel(&dst, &root);
-    let caps = probe_wine_capabilities(&wine_root);
-    let engine = WineEngine {
-        id: id.to_string(),
-        kind: EngineKind::Wine,
-        version: read_wine_version(&wine_root, id),
-        root,
-        wine_bin: "bin/wine".to_string(),
-        wineserver_bin: "bin/wineserver".to_string(),
-        supports_msync: caps.supports_msync,
-        supports_esync: caps.supports_esync,
-        supports_dxmt_metal_view: caps.supports_dxmt_metal_view,
-        supports_wow64: caps.supports_wow64,
-    };
+        let caps = probe_wine_capabilities(&wine_root);
+        let engine = WineEngine {
+            id: id.to_string(),
+            kind: EngineKind::Wine,
+            version: read_wine_version(&wine_root, id),
+            root,
+            wine_bin: "bin/wine".to_string(),
+            wineserver_bin: "bin/wineserver".to_string(),
+            supports_msync: caps.supports_msync,
+            supports_esync: caps.supports_esync,
+            supports_dxmt_metal_view: caps.supports_dxmt_metal_view,
+            supports_wow64: caps.supports_wow64,
+        };
 
-    write_toml_file(&dst.join(ENGINE_MANIFEST), &engine)?;
-    Ok(engine)
+        write_toml_file(&staging.join(ENGINE_MANIFEST), &engine)?;
+        set_readonly_no_follow(&staging)?;
+
+        if dst.exists() {
+            return Err(PhotonError::EngineAlreadyExists {
+                kind: "wine".to_string(),
+                id: id.to_string(),
+            });
+        }
+        fs::rename(&staging, &dst).map_err(|source| PhotonError::Io {
+            path: dst.clone(),
+            source,
+        })?;
+        Ok(engine)
+    })();
+
+    if result.is_err() && (staging.exists() || fs::symlink_metadata(&staging).is_ok()) {
+        let _ = remove_dir_force(&staging);
+    }
+    result
 }
 
 pub fn register_dxmt(paths: &PhotonPaths, id: &str, source_path: &Path) -> Result<DxmtEngine> {
     validate_engine_id(id)?;
     paths.ensure_dirs()?;
 
-    let dst = paths.engines_dxmt_dir().join(id);
+    let dxmt_pool = paths.engines_dxmt_dir();
+    let dst = dxmt_pool.join(id);
     if dst.exists() {
         return Err(PhotonError::EngineAlreadyExists {
             kind: "dxmt".to_string(),
@@ -428,30 +647,54 @@ pub fn register_dxmt(paths: &PhotonPaths, id: &str, source_path: &Path) -> Resul
         });
     }
 
-    cow_clone_dir(source_path, &dst)?;
-    strip_quarantine(&dst);
+    let staging = unique_staging_path(&dxmt_pool, id);
+    cow_clone_dir(source_path, &staging)?;
 
-    let root = match discover_dxmt_root(&dst) {
-        Ok(r) => r,
-        Err(err) => {
-            let _ = fs::remove_dir_all(&dst);
-            return Err(err);
+    let result = (|| -> Result<DxmtEngine> {
+        make_writable_no_follow(&staging)?;
+        strip_quarantine(&staging);
+
+        let root = discover_dxmt_root(&staging)?;
+        let dxmt_root = join_rel(&staging, &root);
+
+        let has_unix_so = dir_has_file_with_ext(&dxmt_root.join("x86_64-unix"), "so");
+        let has_win64_dll = dir_has_file_with_ext(&dxmt_root.join("x86_64-windows"), "dll");
+        if !has_unix_so || !has_win64_dll {
+            return Err(PhotonError::InvalidRecipe(format!(
+                "DXMT bundle at {} must contain at least one x86_64-unix/*.so and x86_64-windows/*.dll",
+                dxmt_root.display()
+            )));
         }
-    };
 
-    let dxmt_root = join_rel(&dst, &root);
-    let engine = DxmtEngine {
-        id: id.to_string(),
-        kind: EngineKind::Dxmt,
-        version: id.to_string(),
-        root,
-        supports_64bit: dxmt_root.join("x86_64-windows").is_dir()
-            && dxmt_root.join("x86_64-unix").is_dir(),
-        supports_32bit: dxmt_root.join("i386-windows").is_dir(),
-    };
+        let engine = DxmtEngine {
+            id: id.to_string(),
+            kind: EngineKind::Dxmt,
+            version: id.to_string(),
+            root,
+            supports_64bit: true,
+            supports_32bit: dir_has_file_with_ext(&dxmt_root.join("i386-windows"), "dll"),
+        };
 
-    write_toml_file(&dst.join(ENGINE_MANIFEST), &engine)?;
-    Ok(engine)
+        write_toml_file(&staging.join(ENGINE_MANIFEST), &engine)?;
+        set_readonly_no_follow(&staging)?;
+
+        if dst.exists() {
+            return Err(PhotonError::EngineAlreadyExists {
+                kind: "dxmt".to_string(),
+                id: id.to_string(),
+            });
+        }
+        fs::rename(&staging, &dst).map_err(|source| PhotonError::Io {
+            path: dst.clone(),
+            source,
+        })?;
+        Ok(engine)
+    })();
+
+    if result.is_err() && (staging.exists() || fs::symlink_metadata(&staging).is_ok()) {
+        let _ = remove_dir_force(&staging);
+    }
+    result
 }
 
 pub fn load_wine_engine(paths: &PhotonPaths, id: &str) -> Result<WineEngine> {
@@ -545,6 +788,27 @@ mod tests {
     }
 
     #[test]
+    fn parse_nm_symbols_handles_macho_and_ignores_noise() {
+        let nm_out = "\
+/path/to/winemac.so:
+0000000000012340 T _macdrv_functions
+0000000000012380 D _macdrv_view_create_metal_view
+00000000000123c0 T macdrv_view_get_metal_layer
+                 U _macdrv_view_release_metal_view
+0000000000099999 t _fake_macdrv_functions_helper
+";
+        let syms = parse_nm_symbols(nm_out);
+        assert!(syms.contains("macdrv_functions"));
+        assert!(syms.contains("macdrv_view_create_metal_view"));
+        assert!(syms.contains("macdrv_view_get_metal_layer"));
+        // Undefined (U) imported symbol must NOT be treated as exported.
+        assert!(!syms.contains("macdrv_view_release_metal_view"));
+        // Substring noise is stored under its exact name, NOT as macdrv_functions
+        assert!(!syms.contains("macdrv_functions_helper"));
+        assert!(syms.contains("fake_macdrv_functions_helper"));
+    }
+
+    #[test]
     fn probes_wine_capabilities_accurately() {
         let tmp = TempDir::new().expect("tempdir");
         let root = tmp.path();
@@ -553,6 +817,7 @@ mod tests {
             &root.join("lib/wine/x86_64-unix/ntdll.so"),
             b"\0WINEMSYNC\0WINEESYNC\0",
         );
+        write_file(&root.join("bin/wineserver"), b"server");
         write_file(
             &root.join("lib/wine/x86_64-unix/winemac.so"),
             b"macdrv_functions\0macdrv_view_create_metal_view\0macdrv_view_get_metal_layer\0macdrv_view_release_metal_view",
@@ -584,6 +849,16 @@ mod tests {
         write_file(&bundle.path().join("wswine.bundle/bin/wine"), b"");
         assert_eq!(discover_wine_root(bundle.path()).unwrap(), "wswine.bundle");
 
+        let contents = TempDir::new().expect("tempdir");
+        write_file(
+            &contents.path().join("Contents/Resources/wine/bin/wine"),
+            b"",
+        );
+        assert_eq!(
+            discover_wine_root(contents.path()).unwrap(),
+            "Contents/Resources/wine"
+        );
+
         let app = TempDir::new().expect("tempdir");
         write_file(
             &app.path().join("Wine Staging.app/Contents/Resources/wine/bin/wine"),
@@ -596,7 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn register_and_list_wine_and_dxmt_round_trip() {
+    fn register_and_list_wine_and_dxmt_round_trip_and_readonly_cleanup() {
         let home = TempDir::new().expect("home");
         let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None)
             .expect("resolve paths");
@@ -614,12 +889,33 @@ mod tests {
         assert!(!registered.supports_esync);
         assert!(registered.supports_dxmt_metal_view);
 
+        // Registered wine engine directory should be marked read-only
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(registered.engine_dir(&paths))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o222, 0, "expected read-only engine dir, got {mode:#o}");
+        }
+
         let loaded = load_wine_engine(&paths, "test-wine").expect("load wine");
         assert_eq!(loaded, registered);
         assert_eq!(list_wine_engines(&paths).unwrap().len(), 1);
 
         let dup = register_wine(&paths, "test-wine", wine_src.path());
         assert!(matches!(dup, Err(PhotonError::EngineAlreadyExists { .. })));
+
+        // Force-remove read-only registered engine dir cleanly
+        remove_dir_force(&registered.engine_dir(&paths)).expect("remove readonly engine");
+        assert!(!registered.engine_dir(&paths).exists());
+
+        // Failed registration (missing wineserver) leaves no staging residue
+        let bad_wine = TempDir::new().expect("bad wine");
+        write_file(&bad_wine.path().join("bin/wine"), b"wine-only");
+        assert!(register_wine(&paths, "bad-wine", bad_wine.path()).is_err());
+        assert!(list_wine_engines(&paths).unwrap().is_empty());
 
         let dxmt_src = TempDir::new().expect("dxmt src");
         write_file(&dxmt_src.path().join("x86_64-unix/winemetal.so"), b"so");
@@ -635,7 +931,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn cow_clone_and_make_writable_preserve_symlinks() {
+    fn cow_clone_readonly_dir_and_make_writable_preserve_symlinks() {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = TempDir::new().expect("tempdir");
@@ -644,26 +940,24 @@ mod tests {
         write_file(&src.join("readonly.txt"), b"hello");
         std::os::unix::fs::symlink(Path::new("/"), src.join("z:")).expect("symlink");
 
-        let mut perms = fs::metadata(src.join("readonly.txt")).unwrap().permissions();
-        perms.set_mode(0o444);
-        fs::set_permissions(src.join("readonly.txt"), perms).unwrap();
+        // Mark file 0o444 and dir 0o555
+        let mut fperms = fs::metadata(src.join("readonly.txt")).unwrap().permissions();
+        fperms.set_mode(0o444);
+        fs::set_permissions(src.join("readonly.txt"), fperms).unwrap();
+        let mut dperms = fs::metadata(&src).unwrap().permissions();
+        dperms.set_mode(0o555);
+        fs::set_permissions(&src, dperms).unwrap();
 
         cow_clone_dir(&src, &dst).expect("cow clone");
-        assert!(
-            fs::symlink_metadata(dst.join("z:"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert_eq!(fs::read_link(dst.join("z:")).unwrap(), Path::new("/"));
 
         make_writable_no_follow(&dst).expect("make writable");
         let mode = fs::metadata(dst.join("readonly.txt")).unwrap().permissions().mode();
         assert_ne!(mode & 0o200, 0);
-        assert!(
-            fs::symlink_metadata(dst.join("z:"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert_eq!(fs::read_link(dst.join("z:")).unwrap(), Path::new("/"));
+
+        // Clean up read-only source via remove_dir_force
+        remove_dir_force(&src).expect("remove readonly src");
+        assert!(!src.exists());
     }
 }

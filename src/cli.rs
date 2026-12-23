@@ -11,7 +11,10 @@ use crate::recipe::Recipe;
 use crate::runner::{RunOptions, run_recipe};
 
 #[derive(Debug, Parser)]
-#[command(name = "photon", about = "Declarative Windows game launcher orchestrator for macOS")]
+#[command(
+    name = "photon",
+    about = "Declarative Windows game launcher orchestrator for macOS"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
@@ -35,13 +38,13 @@ pub enum Commands {
         command: RecipeCommands,
     },
 
-    /// Engine registry commands (M2.2)
+    /// Engine registry commands
     Engine {
         #[command(subcommand)]
         command: EngineCommands,
     },
 
-    /// Initialize prefix and runtime overlay for a recipe (M2.2)
+    /// Initialize prefix and runtime overlay for a recipe
     Init {
         /// Path to game.toml recipe
         recipe: PathBuf,
@@ -65,7 +68,7 @@ pub enum Commands {
         extra_args: Vec<String>,
     },
 
-    /// Prefix lifecycle commands (M2.2)
+    /// Prefix lifecycle commands
     Prefix {
         #[command(subcommand)]
         command: PrefixCommands,
@@ -83,7 +86,7 @@ pub enum RecipeCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum EngineCommands {
-    /// Register a local Wine or DXMT engine (M2.2)
+    /// Register a local Wine or DXMT engine
     Register {
         #[arg(value_enum)]
         kind: EngineKindArg,
@@ -92,7 +95,7 @@ pub enum EngineCommands {
         #[arg(long)]
         path: PathBuf,
     },
-    /// List registered Wine and DXMT engines (M2.2)
+    /// List registered Wine and DXMT engines
     List,
 }
 
@@ -104,9 +107,9 @@ pub enum EngineKindArg {
 
 #[derive(Debug, Subcommand)]
 pub enum PrefixCommands {
-    /// Remove a game's prefix directory (M2.2)
+    /// Remove a game's prefix directory
     Rm { game_id: String },
-    /// Reset a game's prefix from its base prefix (M2.2)
+    /// Reset a game's prefix from its base prefix
     Reset { game_id: String },
 }
 
@@ -258,22 +261,25 @@ pub fn run() -> Result<()> {
                     extra_args,
                 },
             )?;
-            if !result.dry_run {
-                if result.timed_out {
-                    eprintln!(
-                        "photon run timed out (expected? exit={}); log={}",
-                        result.exit_code,
-                        result.log_file.display()
-                    );
-                } else {
-                    eprintln!(
-                        "photon run finished: exit={} log={}",
-                        result.exit_code,
-                        result.log_file.display()
-                    );
-                }
+            if result.dry_run {
+                return Ok(());
             }
-            if result.exit_code == 0 || result.timed_out {
+            if result.timed_out {
+                return Err(PhotonError::CommandFailed {
+                    cmd: "run".to_string(),
+                    details: format!(
+                        "timed out after {}s (exit 124); log: {}",
+                        timeout.unwrap_or(0),
+                        result.log_file.display()
+                    ),
+                });
+            }
+            eprintln!(
+                "photon run finished: exit={} log={}",
+                result.exit_code,
+                result.log_file.display()
+            );
+            if result.exit_code == 0 {
                 Ok(())
             } else {
                 Err(PhotonError::CommandFailed {
@@ -357,7 +363,7 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn format_paths_json(paths: &PhotonPaths) -> String {
+pub(crate) fn format_paths_json(paths: &PhotonPaths) -> String {
     let mode = match &paths.mode {
         PathMode::PhotonHome(_) => "photon_home",
         PathMode::Xdg => "xdg",
@@ -392,4 +398,60 @@ fn format_paths_json(paths: &PhotonPaths) -> String {
         field("tmp_dir", paths.tmp_dir().display().to_string()),
     ];
     format!("{{\n{}\n}}\n", lines.join(",\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn format_paths_json_escapes_special_characters() {
+        let paths = PhotonPaths::resolve_from_env(
+            Some(Path::new("/tmp/a\"b\\c\td")),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let json = format_paths_json(&paths);
+        assert!(json.contains("\"mode\": \"photon_home\""));
+        assert!(json.contains("/tmp/a\\\"b\\\\c\\td/config"));
+    }
+
+    #[test]
+    fn clap_rejects_conflicting_hud_flags_and_parses_extra_args() {
+        let conflict = Cli::try_parse_from(["photon", "run", "game.toml", "--hud", "--no-hud"]);
+        assert!(conflict.is_err());
+
+        let parsed = Cli::try_parse_from([
+            "photon",
+            "run",
+            "game.toml",
+            "--no-hud",
+            "--timeout",
+            "15",
+            "--",
+            "-mode",
+            "dx11",
+        ])
+        .expect("should parse valid run args");
+
+        match parsed.command {
+            Commands::Run {
+                hud,
+                no_hud,
+                timeout,
+                extra_args,
+                ..
+            } => {
+                assert!(!hud);
+                assert!(no_hud);
+                assert_eq!(timeout, Some(15));
+                assert_eq!(extra_args, vec!["-mode", "dx11"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
 }

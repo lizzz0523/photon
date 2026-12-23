@@ -25,7 +25,7 @@
 2. **核心方案：APFS CoW 组合运行时（Runtime Overlay）**
    - 保持 `engines/wine/<wine_id>/` 本体完全只读。
    - 按 `(wine_id, backend, backend_ver)` 组合键，通过 macOS 原生 `cp -c -P -R`（**严禁使用 `cp -c -r`**：macOS 上 `cp -c -r` 会跟随符号链接如 `dosdevices/z: -> /` 并尝试克隆整个根文件系统）秒级克隆出缓存目录：
-     `runtimes/<wine_id>__<backend>_<backend_ver>/`（APFS 写时复制，几乎零额外物理块占用）。
+     `runtimes/<wine_id>__<backend>-<backend_ver>/`（例如 `runtimes/sikarugir-10.0_8__dxmt-v0.81/`，APFS 写时复制，几乎零额外物理块占用）。
    - 在组合目录内注入对应后端的 `.so` / `.dll`，同时向游戏 `pfx/drive_c/windows/system32/` 同步 64 位 DLL；对于 32 位 WoW64 兼容，同时将 `i386-windows/*.dll` 同步至 `$WINE_ROOT/lib/wine/i386-windows/` 与 `pfx/drive_c/windows/syswow64/`。
 3. **显式声明同步原语能力**
    - 上游 `wine-staging-11.23-macos-x64` 的 `ntdll.so` 与 `wineserver` **不含** `msync` / `WINEMSYNC` 符号。
@@ -241,3 +241,4 @@ pub trait GraphicsBackend {
 - **沙箱测试隔离**：集成测试统一使用临时 `PHOTON_HOME`，不触碰用户全局 `~/.config`、`~/.local/share`、`~/.cache`。
 - **APFS 降级提示**：若 `PHOTON_HOME` 指向非 APFS 卷，`doctor` 显式告警并回退提示，避免 CoW 克隆静默失败。
 - **macOS 沙箱运行限制**：如在受限执行环境中运行 `wineserver`，会因 Mach port 限制失败，集成测试需注明在非沙箱宿主环境执行。
+- **信号清理说明**：Phase 2 严格保持零 `unsafe` 与最小依赖，未安装 `SIGINT`/`SIGTERM` 全局信号处理器（将在 Phase 3 引入 `ctrlc` crate 以在不引入 `unsafe` 的前提下实现优雅中断回收）。

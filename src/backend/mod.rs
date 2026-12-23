@@ -11,6 +11,7 @@ use crate::recipe::{GraphicsBackendKind, PrefixArch, Recipe};
 pub trait GraphicsBackend {
     fn id(&self) -> &str;
     fn cache_key(&self) -> String;
+    fn stamp(&self) -> Result<String>;
     fn check_wine_compatibility(&self, wine: &WineEngine) -> Result<()>;
     fn install_to_overlay(&self, overlay_wine_root: &Path) -> Result<()>;
     fn install_to_prefix(&self, prefix_dir: &Path, arch: PrefixArch) -> Result<()>;
@@ -36,5 +37,83 @@ pub fn resolve_backend(paths: &PhotonPaths, recipe: &Recipe) -> Result<Box<dyn G
             let root = engine.root_path(paths);
             Ok(Box::new(dxmt::DxmtBackend::new(engine.id, root)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{EngineKind, write_toml_file};
+    use crate::recipe::{
+        EngineConfig, GameConfig, GraphicsConfig, PrefixConfig, SCHEMA_VERSION, SyncMode,
+    };
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn sample_recipe(backend: GraphicsBackendKind, version: Option<&str>) -> Recipe {
+        Recipe {
+            schema_version: SCHEMA_VERSION,
+            game: GameConfig {
+                id: "demo".to_string(),
+                name: None,
+                exe: "demo.exe".to_string(),
+                args: Vec::new(),
+                workdir: None,
+            },
+            engine: EngineConfig {
+                wine: "mock-wine".to_string(),
+                sync: SyncMode::Auto,
+            },
+            graphics: GraphicsConfig {
+                backend,
+                version: version.map(str::to_string),
+                hud: false,
+            },
+            prefix: PrefixConfig::default(),
+            env: Default::default(),
+            process_overrides: Default::default(),
+        }
+    }
+
+    #[test]
+    fn resolve_backend_dispatches_builtin_and_dxmt() {
+        let tmp = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(tmp.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+
+        let builtin = resolve_backend(&paths, &sample_recipe(GraphicsBackendKind::Builtin, None))
+            .expect("resolve builtin");
+        assert_eq!(builtin.id(), "builtin");
+        assert_eq!(builtin.cache_key(), "builtin");
+        assert!(builtin.dll_overrides().is_empty());
+        assert_eq!(
+            builtin.env_vars(&paths, true),
+            vec![("MTL_HUD_ENABLED".to_string(), "1".to_string())]
+        );
+        assert!(builtin.env_vars(&paths, false).is_empty());
+
+        let dxmt_dir = paths.engines_dxmt_dir().join("v0.81");
+        fs::create_dir_all(&dxmt_dir).unwrap();
+        let dxmt_meta = crate::engine::DxmtEngine {
+            id: "v0.81".to_string(),
+            kind: EngineKind::Dxmt,
+            version: "v0.81".to_string(),
+            root: ".".to_string(),
+            supports_64bit: true,
+            supports_32bit: true,
+        };
+        write_toml_file(&dxmt_dir.join(crate::engine::ENGINE_MANIFEST), &dxmt_meta).unwrap();
+
+        let dxmt = resolve_backend(
+            &paths,
+            &sample_recipe(GraphicsBackendKind::Dxmt, Some("v0.81")),
+        )
+        .expect("resolve dxmt");
+        assert_eq!(dxmt.id(), "dxmt");
+        assert_eq!(dxmt.cache_key(), "dxmt-v0.81");
+        assert!(dxmt.dll_overrides().contains(&("d3d11", "n,b")));
+        let vars = dxmt.env_vars(&paths, true);
+        assert!(vars.iter().any(|(k, _)| k == "DXMT_METAL_SHADER_CACHE_PATH"));
+        assert!(vars.iter().any(|(k, v)| k == "MTL_HUD_ENABLED" && v == "1"));
     }
 }

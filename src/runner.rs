@@ -3,6 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,7 +13,7 @@ use tracing::warn;
 use crate::backend::{GraphicsBackend, resolve_backend};
 use crate::engine::{WineEngine, join_rel, load_wine_engine};
 use crate::error::{PhotonError, Result};
-use crate::paths::PhotonPaths;
+use crate::paths::{PhotonPaths, absolutize_if_relative};
 use crate::prefix::{init_recipe_prefix, kill_wineserver, run_wine_with_timeout};
 use crate::recipe::{PrefixArch, PrefixMode, Recipe, SyncMode, merge_dll_overrides};
 
@@ -23,6 +24,13 @@ pub struct RunOptions {
     pub dry_run: bool,
     pub timeout_secs: Option<u64>,
     pub extra_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchTargets {
+    pub wine_bin: PathBuf,
+    pub wineserver_bin: PathBuf,
+    pub prefix_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,8 +65,14 @@ impl LaunchPlan {
         if let Some(t) = self.timeout {
             out.push_str(&format!("timeout:       {}s\n", t.as_secs()));
         }
-        if !self.env_remove.is_empty() {
-            out.push_str(&format!("env_remove:    {}\n", self.env_remove.join(", ")));
+        let effective_remove: Vec<&str> = self
+            .env_remove
+            .iter()
+            .filter(|k| !self.env.contains_key(*k))
+            .map(String::as_str)
+            .collect();
+        if !effective_remove.is_empty() {
+            out.push_str(&format!("env_remove:    {}\n", effective_remove.join(", ")));
         }
         out.push_str("env:\n");
         for (k, v) in &self.env {
@@ -105,11 +119,73 @@ pub fn resolve_winedebug(spec: &str) -> Result<String> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaunchTargets {
-    pub wine_bin: PathBuf,
-    pub wineserver_bin: PathBuf,
-    pub prefix_dir: PathBuf,
+/// Translate a Windows or POSIX `workdir` path into a host path inside `prefix_dir`.
+pub fn resolve_workdir(recipe: &Recipe, prefix_dir: &Path) -> Result<Option<PathBuf>> {
+    let raw = match recipe.game.workdir.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => s,
+        _ => {
+            let exe_path = Path::new(&recipe.game.exe);
+            if exe_path.is_file()
+                && let Some(parent) = exe_path.parent()
+            {
+                return Ok(Some(absolutize_if_relative(parent)?));
+            }
+            return Ok(None);
+        }
+    };
+
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest = raw[2..]
+            .trim_start_matches(['\\', '/'])
+            .replace('\\', "/");
+
+        let translated = match drive {
+            'c' => {
+                if rest.is_empty() {
+                    prefix_dir.join("drive_c")
+                } else {
+                    prefix_dir.join("drive_c").join(rest)
+                }
+            }
+            'z' => {
+                if rest.is_empty() {
+                    PathBuf::from("/")
+                } else {
+                    PathBuf::from("/").join(rest)
+                }
+            }
+            other => {
+                let drive_root = prefix_dir.join("dosdevices").join(format!("{other}:"));
+                if rest.is_empty() {
+                    drive_root
+                } else {
+                    drive_root.join(rest)
+                }
+            }
+        };
+        return Ok(Some(translated));
+    }
+
+    Ok(Some(absolutize_if_relative(Path::new(raw))?))
+}
+
+fn push_remove_unique(list: &mut Vec<String>, key: &str) {
+    if !list.iter().any(|existing| existing == key) {
+        list.push(key.to_string());
+    }
+}
+
+fn unique_log_file(logs_dir: &Path, game_id: &str) -> PathBuf {
+    static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let seq = LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+    logs_dir.join(format!("{game_id}-{unix_ms}-{pid}-{seq}.log"))
 }
 
 pub fn build_launch_plan(
@@ -125,10 +201,23 @@ pub fn build_launch_plan(
         wineserver_bin,
         prefix_dir,
     } = targets;
+
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     let mut env_remove: Vec<String> = Vec::new();
 
-    // Isolation environment
+    // Always strip inherited Wine loader/debug overrides before populating our own.
+    for key in ["WINEDEBUG", "WINELOADER", "WINESERVER", "WINE"] {
+        push_remove_unique(&mut env_remove, key);
+    }
+
+    // Apply user recipe env vars FIRST (defense-in-depth: Photon-managed keys override below).
+    for (k, v) in &recipe.env {
+        if k != "WINEDLLOVERRIDES" {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+
+    // Isolation environment (Photon-managed, always authoritative).
     env.insert("WINEPREFIX".to_string(), prefix_dir.display().to_string());
     env.insert("TMPDIR".to_string(), paths.tmp_dir().display().to_string());
     env.insert(
@@ -147,62 +236,75 @@ pub fn build_launch_plan(
     if recipe.prefix.arch == PrefixArch::Win64 {
         env.insert("WINEARCH".to_string(), "win64".to_string());
     } else {
-        env_remove.push("WINEARCH".to_string());
+        env.remove("WINEARCH");
+        push_remove_unique(&mut env_remove, "WINEARCH");
     }
 
-    // Sync primitive resolution based on probed Wine capabilities
+    // Sync primitive resolution based on probed Wine capabilities.
     match recipe.engine.sync {
         SyncMode::Auto => {
             if wine.supports_msync {
                 env.insert("WINEMSYNC".to_string(), "1".to_string());
-                env_remove.push("WINEESYNC".to_string());
+                env.remove("WINEESYNC");
+                push_remove_unique(&mut env_remove, "WINEESYNC");
             } else if wine.supports_esync {
                 env.insert("WINEESYNC".to_string(), "1".to_string());
-                env_remove.push("WINEMSYNC".to_string());
+                env.remove("WINEMSYNC");
+                push_remove_unique(&mut env_remove, "WINEMSYNC");
             } else {
-                env_remove.push("WINEMSYNC".to_string());
-                env_remove.push("WINEESYNC".to_string());
+                env.remove("WINEMSYNC");
+                env.remove("WINEESYNC");
+                push_remove_unique(&mut env_remove, "WINEMSYNC");
+                push_remove_unique(&mut env_remove, "WINEESYNC");
             }
         }
         SyncMode::Msync => {
             if wine.supports_msync {
                 env.insert("WINEMSYNC".to_string(), "1".to_string());
+                env.remove("WINEESYNC");
+                push_remove_unique(&mut env_remove, "WINEESYNC");
             } else {
                 warn!(
                     wine = %wine.id,
                     "recipe requested sync=msync but engine does not advertise msync support"
                 );
-                env_remove.push("WINEMSYNC".to_string());
+                env.remove("WINEMSYNC");
+                push_remove_unique(&mut env_remove, "WINEMSYNC");
             }
         }
         SyncMode::Esync => {
             if wine.supports_esync {
                 env.insert("WINEESYNC".to_string(), "1".to_string());
+                env.remove("WINEMSYNC");
+                push_remove_unique(&mut env_remove, "WINEMSYNC");
             } else {
                 warn!(
                     wine = %wine.id,
                     "recipe requested sync=esync but engine does not advertise esync support"
                 );
-                env_remove.push("WINEESYNC".to_string());
+                env.remove("WINEESYNC");
+                push_remove_unique(&mut env_remove, "WINEESYNC");
             }
         }
         SyncMode::None => {
-            env_remove.push("WINEMSYNC".to_string());
-            env_remove.push("WINEESYNC".to_string());
+            env.remove("WINEMSYNC");
+            env.remove("WINEESYNC");
+            push_remove_unique(&mut env_remove, "WINEMSYNC");
+            push_remove_unique(&mut env_remove, "WINEESYNC");
         }
     }
 
-    // HUD & backend environment
+    // HUD & backend environment (CLI --hud/--no-hud always wins over recipe).
     let effective_hud = opts.hud.unwrap_or(recipe.graphics.hud);
     for (k, v) in backend.env_vars(paths, effective_hud) {
         env.insert(k, v);
     }
     if !effective_hud {
         env.remove("MTL_HUD_ENABLED");
-        env_remove.push("MTL_HUD_ENABLED".to_string());
+        push_remove_unique(&mut env_remove, "MTL_HUD_ENABLED");
     }
 
-    // WINEDLLOVERRIDES: base headless + backend overrides + user overrides
+    // WINEDLLOVERRIDES: base headless + backend overrides + user overrides.
     let mut base_overrides: Vec<(&str, &str)> = vec![("winemenubuilder.exe", "d")];
     if recipe.prefix.headless_safe {
         base_overrides.push(("mscoree", "d"));
@@ -217,14 +319,7 @@ pub fn build_launch_plan(
         env.insert("WINEDLLOVERRIDES".to_string(), merged_overrides);
     }
 
-    // Apply additional recipe env vars (excluding WINEDLLOVERRIDES)
-    for (k, v) in &recipe.env {
-        if k != "WINEDLLOVERRIDES" {
-            env.insert(k.clone(), v.clone());
-        }
-    }
-
-    // WINEDEBUG resolution
+    // WINEDEBUG resolution.
     let winedebug = if let Some(spec) = opts.debug.as_deref() {
         resolve_winedebug(spec)?
     } else if let Some(existing) = recipe.env.get("WINEDEBUG") {
@@ -234,33 +329,17 @@ pub fn build_launch_plan(
     };
     env.insert("WINEDEBUG".to_string(), winedebug);
 
-    // Workdir resolution
-    let workdir = recipe
-        .game
-        .workdir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            let exe_path = Path::new(&recipe.game.exe);
-            if exe_path.is_file() {
-                exe_path.parent().map(Path::to_path_buf)
-            } else {
-                None
-            }
-        });
+    // Ensure keys explicitly set in `env` are not also listed in `env_remove`
+    // (we apply env_remove first, then env, so keeping both is harmless to Command,
+    // and stripping duplicates keeps dry-run output unambiguous).
+    env_remove.retain(|k| !env.contains_key(k));
+
+    let workdir = resolve_workdir(recipe, &prefix_dir)?;
 
     let mut args = recipe.game.args.clone();
     args.extend(opts.extra_args.iter().cloned());
 
-    let unix_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let log_file = paths
-        .logs_dir()
-        .join(format!("{}-{unix_secs}.log", recipe.game.id));
+    let log_file = unique_log_file(&paths.logs_dir(), &recipe.game.id);
 
     Ok(LaunchPlan {
         wine_bin,
@@ -282,6 +361,7 @@ fn spawn_byte_tee<R: Read + Send + 'static, W: Write + Send + 'static>(
     mut reader: R,
     log: Arc<Mutex<File>>,
     mut mirror: Option<W>,
+    stream_name: &'static str,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
@@ -290,18 +370,148 @@ fn spawn_byte_tee<R: Read + Send + 'static, W: Write + Send + 'static>(
                 Ok(0) => break,
                 Ok(n) => {
                     let chunk = &buf[..n];
-                    if let Ok(mut file) = log.lock() {
-                        let _ = file.write_all(chunk);
+                    match log.lock() {
+                        Ok(mut file) => {
+                            if let Err(err) = file.write_all(chunk) {
+                                warn!(stream = stream_name, error = %err, "failed writing to log file");
+                            }
+                        }
+                        Err(err) => {
+                            warn!(stream = stream_name, error = %err, "log file mutex poisoned");
+                        }
                     }
                     if let Some(out) = mirror.as_mut() {
-                        let _ = out.write_all(chunk);
+                        if let Err(err) = out.write_all(chunk) {
+                            warn!(stream = stream_name, error = %err, "failed mirroring stream output");
+                        }
                         let _ = out.flush();
                     }
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(err) => {
+                    warn!(stream = stream_name, error = %err, "stream reader error");
+                    break;
+                }
             }
         }
+    })
+}
+
+fn execute_launch_plan(plan: &LaunchPlan) -> Result<RunResult> {
+    if let Some(parent) = plan.log_file.parent() {
+        fs::create_dir_all(parent).map_err(|source| PhotonError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let log_handle = File::create(&plan.log_file).map_err(|source| PhotonError::Io {
+        path: plan.log_file.clone(),
+        source,
+    })?;
+    let shared_log = Arc::new(Mutex::new(log_handle));
+
+    let mut cmd = Command::new(&plan.wine_bin);
+    cmd.arg(&plan.exe)
+        .args(&plan.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if let Some(wd) = &plan.workdir {
+        cmd.current_dir(wd);
+    }
+    for k in &plan.env_remove {
+        cmd.env_remove(k);
+    }
+    for (k, v) in &plan.env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().map_err(|source| PhotonError::Io {
+        path: plan.wine_bin.clone(),
+        source,
+    })?;
+
+    let stdout_thread = child
+        .stdout
+        .take()
+        .map(|s| spawn_byte_tee(s, Arc::clone(&shared_log), Some(io::stdout()), "stdout"));
+    let stderr_mirror = if plan.stream_stderr {
+        Some(io::stderr())
+    } else {
+        None
+    };
+    let stderr_thread = child
+        .stderr
+        .take()
+        .map(|s| spawn_byte_tee(s, Arc::clone(&shared_log), stderr_mirror, "stderr"));
+
+    let mut timed_out = false;
+    let wait_result: Result<i32> = match plan.timeout {
+        Some(limit) => {
+            let start = Instant::now();
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status.code().unwrap_or(1)),
+                    Ok(None) => {
+                        if start.elapsed() >= limit {
+                            timed_out = true;
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break Ok(124);
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(source) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(PhotonError::Io {
+                            path: plan.wine_bin.clone(),
+                            source,
+                        });
+                    }
+                }
+            }
+        }
+        None => child
+            .wait()
+            .map(|s| s.code().unwrap_or(1))
+            .map_err(|source| PhotonError::Io {
+                path: plan.wine_bin.clone(),
+                source,
+            }),
+    };
+
+    // Always tear down wineserver BEFORE joining stdout/stderr reader threads
+    // in exclusive mode (or on timeout/error) to avoid pipe-inheritance deadlocks!
+    let envs = plan.env_vec();
+    let force_kill = plan.prefix_mode == PrefixMode::Exclusive || timed_out || wait_result.is_err();
+    if force_kill {
+        kill_wineserver(&plan.wineserver_bin, &envs, &plan.env_remove);
+    } else if let Err(err) = run_wine_with_timeout(
+        &plan.wineserver_bin,
+        &["-w"],
+        &plan.wineserver_bin,
+        &envs,
+        &plan.env_remove,
+        Duration::from_secs(30),
+    ) {
+        warn!(error = %err, "wineserver -w timed out in shared mode");
+    }
+
+    if let Some(t) = stdout_thread {
+        let _ = t.join();
+    }
+    if let Some(t) = stderr_thread {
+        let _ = t.join();
+    }
+
+    let exit_code = wait_result?;
+    Ok(RunResult {
+        exit_code,
+        timed_out,
+        log_file: plan.log_file.clone(),
+        dry_run: false,
     })
 }
 
@@ -353,123 +563,7 @@ pub fn run_recipe(paths: &PhotonPaths, recipe: &Recipe, opts: RunOptions) -> Res
         &opts,
     )?;
 
-    if let Some(parent) = plan.log_file.parent() {
-        fs::create_dir_all(parent).map_err(|source| PhotonError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    let log_handle = File::create(&plan.log_file).map_err(|source| PhotonError::Io {
-        path: plan.log_file.clone(),
-        source,
-    })?;
-    let shared_log = Arc::new(Mutex::new(log_handle));
-
-    let mut cmd = Command::new(&plan.wine_bin);
-    cmd.arg(&plan.exe)
-        .args(&plan.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    if let Some(wd) = &plan.workdir {
-        cmd.current_dir(wd);
-    }
-    for k in &plan.env_remove {
-        cmd.env_remove(k);
-    }
-    for (k, v) in &plan.env {
-        cmd.env(k, v);
-    }
-
-    let mut child = cmd.spawn().map_err(|source| PhotonError::Io {
-        path: plan.wine_bin.clone(),
-        source,
-    })?;
-
-    let stdout_thread = child
-        .stdout
-        .take()
-        .map(|s| spawn_byte_tee(s, Arc::clone(&shared_log), Some(io::stdout())));
-    let stderr_mirror = if plan.stream_stderr {
-        Some(io::stderr())
-    } else {
-        None
-    };
-    let stderr_thread = child
-        .stderr
-        .take()
-        .map(|s| spawn_byte_tee(s, Arc::clone(&shared_log), stderr_mirror));
-
-    let mut timed_out = false;
-    let exit_code = match plan.timeout {
-        Some(limit) => {
-            let start = Instant::now();
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break status.code().unwrap_or(1),
-                    Ok(None) => {
-                        if start.elapsed() >= limit {
-                            timed_out = true;
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break 124;
-                        }
-                        thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(source) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(PhotonError::Io {
-                            path: plan.wine_bin.clone(),
-                            source,
-                        });
-                    }
-                }
-            }
-        }
-        None => child
-            .wait()
-            .map_err(|source| PhotonError::Io {
-                path: plan.wine_bin.clone(),
-                source,
-            })?
-            .code()
-            .unwrap_or(1),
-    };
-
-    if let Some(t) = stdout_thread {
-        let _ = t.join();
-    }
-    if let Some(t) = stderr_thread {
-        let _ = t.join();
-    }
-
-    // Always clean up wineserver according to prefix mode
-    let envs = plan.env_vec();
-    match plan.prefix_mode {
-        PrefixMode::Exclusive => {
-            kill_wineserver(&plan.wineserver_bin, &envs);
-        }
-        PrefixMode::Shared => {
-            if let Err(err) = run_wine_with_timeout(
-                &plan.wineserver_bin,
-                &["-w"],
-                &plan.wineserver_bin,
-                &envs,
-                Duration::from_secs(30),
-            ) {
-                warn!(error = %err, "wineserver -w timed out in shared mode");
-            }
-        }
-    }
-
-    Ok(RunResult {
-        exit_code,
-        timed_out,
-        log_file: plan.log_file,
-        dry_run: false,
-    })
+    execute_launch_plan(&plan)
 }
 
 #[cfg(test)]
@@ -499,7 +593,10 @@ mod tests {
 
     fn base_recipe(sync: SyncMode, hud: bool) -> Recipe {
         let mut env = BTreeMap::new();
-        env.insert("WINEDLLOVERRIDES".to_string(), "d3dcompiler_47=n,b;dxgi=b".to_string());
+        env.insert(
+            "WINEDLLOVERRIDES".to_string(),
+            "d3dcompiler_47=n,b;dxgi=b".to_string(),
+        );
         env.insert("CUSTOM_FOO".to_string(), "bar".to_string());
         Recipe {
             schema_version: SCHEMA_VERSION,
@@ -544,7 +641,6 @@ mod tests {
         let backend = DxmtBackend::new("v0.81".to_string(), tmp.path().to_path_buf());
         let opts = RunOptions::default();
 
-        // Auto picks msync first, then esync, then none
         let p_msync = build_launch_plan(
             &paths,
             &base_recipe(SyncMode::Auto, false),
@@ -581,8 +677,7 @@ mod tests {
         assert!(!p_none.env.contains_key("WINEMSYNC"));
         assert!(!p_none.env.contains_key("WINEESYNC"));
 
-        // Explicit Msync on incapable engine removes WINEMSYNC instead of exporting it
-        let p_forced = build_launch_plan(
+        let p_forced_msync = build_launch_plan(
             &paths,
             &base_recipe(SyncMode::Msync, false),
             &mock_wine(false, false),
@@ -591,16 +686,60 @@ mod tests {
             &opts,
         )
         .unwrap();
-        assert!(!p_forced.env.contains_key("WINEMSYNC"));
-        assert!(p_forced.env_remove.contains(&"WINEMSYNC".to_string()));
+        assert!(!p_forced_msync.env.contains_key("WINEMSYNC"));
+        assert!(p_forced_msync.env_remove.contains(&"WINEMSYNC".to_string()));
+
+        let p_forced_esync = build_launch_plan(
+            &paths,
+            &base_recipe(SyncMode::Esync, false),
+            &mock_wine(false, false),
+            &backend,
+            mock_targets(),
+            &opts,
+        )
+        .unwrap();
+        assert!(!p_forced_esync.env.contains_key("WINEESYNC"));
+        assert!(p_forced_esync.env_remove.contains(&"WINEESYNC".to_string()));
     }
 
     #[test]
-    fn hud_and_dll_overrides_and_dry_run_render_cleanly() {
+    fn hud_debug_protected_env_defense_and_dry_run() {
         let tmp = TempDir::new().unwrap();
         let paths = PhotonPaths::resolve_from_env(Some(tmp.path()), None, None, None, None).unwrap();
         let backend = DxmtBackend::new("v0.81".to_string(), tmp.path().to_path_buf());
-        let recipe = base_recipe(SyncMode::None, true);
+        let mut recipe = base_recipe(SyncMode::None, true);
+        recipe
+            .env
+            .insert("WINEDEBUG".to_string(), "fixme+all".to_string());
+        // Defense-in-depth even if a caller constructs Recipe bypassing parse_toml
+        recipe
+            .env
+            .insert("WINEPREFIX".to_string(), "/evil".to_string());
+
+        let from_recipe_debug = build_launch_plan(
+            &paths,
+            &recipe,
+            &mock_wine(true, true),
+            &backend,
+            mock_targets(),
+            &RunOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            from_recipe_debug.env.get("WINEDEBUG").map(String::as_str),
+            Some("fixme+all")
+        );
+        assert_eq!(
+            from_recipe_debug.env.get("WINEPREFIX").map(String::as_str),
+            Some("pfx")
+        );
+        assert_eq!(
+            from_recipe_debug
+                .env
+                .get("MTL_HUD_ENABLED")
+                .map(String::as_str),
+            Some("1")
+        );
 
         let no_hud_plan = build_launch_plan(
             &paths,
@@ -616,9 +755,12 @@ mod tests {
             },
         )
         .unwrap();
-
         assert!(!no_hud_plan.env.contains_key("MTL_HUD_ENABLED"));
-        assert!(no_hud_plan.env_remove.contains(&"MTL_HUD_ENABLED".to_string()));
+        assert!(
+            no_hud_plan
+                .env_remove
+                .contains(&"MTL_HUD_ENABLED".to_string())
+        );
         assert_eq!(
             no_hud_plan.env.get("WINEDEBUG").map(String::as_str),
             Some("+loaddll,err+module")
@@ -629,7 +771,9 @@ mod tests {
         );
         assert_eq!(
             no_hud_plan.env.get("WINEDLLOVERRIDES").map(String::as_str),
-            Some("d3d10core=n,b;d3d11=n,b;d3dcompiler_47=n,b;dxgi=b;mscoree=d;mshtml=d;winemenubuilder.exe=d;winemetal=n,b")
+            Some(
+                "d3d10core=n,b;d3d11=n,b;d3dcompiler_47=n,b;dxgi=b;mscoree=d;mshtml=d;winemenubuilder.exe=d;winemetal=n,b"
+            )
         );
         assert_eq!(no_hud_plan.args, vec!["-fullscreen", "--bench"]);
 
@@ -637,10 +781,107 @@ mod tests {
         assert!(rendered.contains("WINEDLLOVERRIDES="));
         assert!(rendered.contains("DXMT_METAL_SHADER_CACHE_PATH="));
         assert!(rendered.contains("TMPDIR="));
+        // WINEDEBUG must not appear in env_remove since it is explicitly set in env
+        assert!(!rendered.contains("env_remove:    WINEDEBUG"));
     }
 
     #[test]
-    fn debug_preset_and_workdir_auto_derivation() {
+    fn windows_and_posix_workdir_translation() {
+        let tmp = TempDir::new().unwrap();
+        let pfx = tmp.path().join("pfx");
+
+        let mut recipe = base_recipe(SyncMode::Auto, false);
+        recipe.game.workdir = Some(r"C:\Program Files\Game\bin".to_string());
+        assert_eq!(
+            resolve_workdir(&recipe, &pfx).unwrap(),
+            Some(pfx.join("drive_c/Program Files/Game/bin"))
+        );
+
+        recipe.game.workdir = Some(r"Z:\Users\demo\app".to_string());
+        assert_eq!(
+            resolve_workdir(&recipe, &pfx).unwrap(),
+            Some(PathBuf::from("/Users/demo/app"))
+        );
+
+        recipe.game.workdir = Some(r"D:\Games\Cool".to_string());
+        assert_eq!(
+            resolve_workdir(&recipe, &pfx).unwrap(),
+            Some(pfx.join("dosdevices/d:/Games/Cool"))
+        );
+
+        // Auto-derive from host .exe when workdir is empty
+        let exe_dir = tmp.path().join("game/bin");
+        fs::create_dir_all(&exe_dir).unwrap();
+        let exe_file = exe_dir.join("app.exe");
+        fs::write(&exe_file, b"mz").unwrap();
+        recipe.game.workdir = None;
+        recipe.game.exe = exe_file.display().to_string();
+        assert_eq!(resolve_workdir(&recipe, &pfx).unwrap(), Some(exe_dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_child_and_does_not_hang_on_inherited_pipes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let fake_wine = tmp.path().join("fake_wine.sh");
+        let fake_srv = tmp.path().join("fake_wineserver.sh");
+        let pid_file = tmp.path().join("bg.pid");
+
+        fs::write(
+            &fake_wine,
+            format!(
+                "#!/bin/sh\n(sleep 30 & echo $! > '{}')\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &fake_srv,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"-k\" ] && [ -f '{}' ]; then kill $(cat '{}') 2>/dev/null || true; fi\n",
+                pid_file.display(),
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+
+        for script in [&fake_wine, &fake_srv] {
+            let mut perms = fs::metadata(script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(script, perms).unwrap();
+        }
+
+        let plan = LaunchPlan {
+            wine_bin: fake_wine,
+            wineserver_bin: fake_srv,
+            exe: "ignored".to_string(),
+            args: Vec::new(),
+            workdir: None,
+            prefix_dir: tmp.path().to_path_buf(),
+            log_file: tmp.path().join("timeout.log"),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            prefix_mode: PrefixMode::Exclusive,
+            timeout: Some(Duration::from_secs(1)),
+            stream_stderr: false,
+        };
+
+        let start = Instant::now();
+        let res = execute_launch_plan(&plan).expect("execute should return timed_out result");
+        let elapsed = start.elapsed();
+
+        assert!(res.timed_out);
+        assert_eq!(res.exit_code, 124);
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "expected prompt timeout teardown, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn debug_preset_validation() {
         assert_eq!(resolve_winedebug("dll").unwrap(), "+loaddll,err+module");
         assert_eq!(resolve_winedebug("err").unwrap(), "err+all");
         assert_eq!(
@@ -653,30 +894,52 @@ mod tests {
         );
         assert_eq!(resolve_winedebug("+tid,err+seh").unwrap(), "+tid,err+seh");
         assert!(resolve_winedebug("bogus").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executes_nonzero_exit_and_shared_mode_wineserver_wait() {
+        use std::os::unix::fs::PermissionsExt;
 
         let tmp = TempDir::new().unwrap();
-        let exe_dir = tmp.path().join("game/bin");
-        fs::create_dir_all(&exe_dir).unwrap();
-        let exe_file = exe_dir.join("app.exe");
-        fs::write(&exe_file, b"mz").unwrap();
+        let fake_wine = tmp.path().join("exit7.sh");
+        let fake_srv = tmp.path().join("srv.sh");
+        let srv_flag = tmp.path().join("srv_args.txt");
 
-        let paths = PhotonPaths::resolve_from_env(Some(tmp.path()), None, None, None, None).unwrap();
-        let backend = DxmtBackend::new("v0.81".to_string(), tmp.path().to_path_buf());
-        let mut recipe = base_recipe(SyncMode::Auto, false);
-        recipe.game.exe = exe_file.display().to_string();
-        recipe.prefix.arch = PrefixArch::Wow64;
-
-        let plan = build_launch_plan(
-            &paths,
-            &recipe,
-            &mock_wine(true, true),
-            &backend,
-            mock_targets(),
-            &RunOptions::default(),
+        fs::write(&fake_wine, "#!/bin/sh\necho hi\nexit 7\n").unwrap();
+        fs::write(
+            &fake_srv,
+            format!("#!/bin/sh\necho \"$1\" > '{}'\nexit 0\n", srv_flag.display()),
         )
         .unwrap();
+        for s in [&fake_wine, &fake_srv] {
+            let mut perms = fs::metadata(s).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(s, perms).unwrap();
+        }
 
-        assert_eq!(plan.workdir.as_deref(), Some(exe_dir.as_path()));
-        assert!(!plan.env.contains_key("WINEARCH"));
+        let plan = LaunchPlan {
+            wine_bin: fake_wine,
+            wineserver_bin: fake_srv,
+            exe: "ignored".to_string(),
+            args: Vec::new(),
+            workdir: None,
+            prefix_dir: tmp.path().to_path_buf(),
+            log_file: tmp.path().join("shared.log"),
+            env: BTreeMap::new(),
+            env_remove: vec!["WINELOADER".to_string()],
+            prefix_mode: PrefixMode::Shared,
+            timeout: Some(Duration::from_secs(5)),
+            stream_stderr: false,
+        };
+
+        let res = execute_launch_plan(&plan).expect("run shared mode");
+        assert!(!res.timed_out);
+        assert_eq!(res.exit_code, 7);
+        assert_eq!(
+            fs::read_to_string(&srv_flag).unwrap().trim(),
+            "-w",
+            "shared mode must invoke wineserver -w (not -k)"
+        );
     }
 }

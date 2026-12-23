@@ -17,6 +17,10 @@ impl GraphicsBackend for BuiltinBackend {
         "builtin".to_string()
     }
 
+    fn stamp(&self) -> Result<String> {
+        Ok("builtin".to_string())
+    }
+
     fn check_wine_compatibility(&self, _wine: &WineEngine) -> Result<()> {
         Ok(())
     }

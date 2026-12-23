@@ -8,6 +8,22 @@ use crate::error::{PhotonError, Result};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
+pub const PROTECTED_ENV_KEYS: [&str; 13] = [
+    "WINEPREFIX",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "DXMT_METAL_SHADER_CACHE_PATH",
+    "WINEARCH",
+    "WINEMSYNC",
+    "WINEESYNC",
+    "MTL_HUD_ENABLED",
+    "WINELOADER",
+    "WINESERVER",
+    "WINE",
+];
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Recipe {
     pub schema_version: u32,
@@ -147,22 +163,53 @@ impl Recipe {
             ));
         }
 
-        if self.engine.wine.trim().is_empty() {
-            return Err(PhotonError::InvalidRecipe(
-                "engine.wine must not be empty".to_string(),
-            ));
+        if !validate_id(&self.engine.wine) {
+            return Err(PhotonError::InvalidRecipe(format!(
+                "invalid engine.wine id '{}': must be 1..=64 chars of [a-z0-9._-], not start with '.' or '-', and not contain '..'",
+                self.engine.wine
+            )));
         }
 
         if self.graphics.backend == GraphicsBackendKind::Dxmt {
-            let has_version = self
+            let version = self
                 .graphics
                 .version
                 .as_deref()
-                .is_some_and(|v| !v.trim().is_empty());
-            if !has_version {
-                return Err(PhotonError::InvalidRecipe(
-                    "graphics.version is required when graphics.backend = \"dxmt\"".to_string(),
-                ));
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    PhotonError::InvalidRecipe(
+                        "graphics.version is required when graphics.backend = \"dxmt\"".to_string(),
+                    )
+                })?;
+            if !validate_id(version) {
+                return Err(PhotonError::InvalidRecipe(format!(
+                    "invalid graphics.version id '{version}': must be 1..=64 chars of [a-z0-9._-], not start with '.' or '-', and not contain '..'"
+                )));
+            }
+        } else if let Some(version) = self.graphics.version.as_deref()
+            && !version.trim().is_empty()
+            && !validate_id(version.trim())
+        {
+            return Err(PhotonError::InvalidRecipe(format!(
+                "invalid graphics.version id '{version}'"
+            )));
+        }
+
+        for key in self.env.keys() {
+            if PROTECTED_ENV_KEYS
+                .iter()
+                .any(|protected| key.eq_ignore_ascii_case(protected))
+            {
+                let hint = match key.to_ascii_uppercase().as_str() {
+                    "MTL_HUD_ENABLED" => "use graphics.hud or --hud/--no-hud",
+                    "WINEMSYNC" | "WINEESYNC" => "use engine.sync",
+                    "WINEARCH" => "use prefix.arch",
+                    _ => "managed internally by Photon for prefix isolation",
+                };
+                return Err(PhotonError::InvalidRecipe(format!(
+                    "env.{key} is protected ({hint})"
+                )));
             }
         }
 
@@ -170,14 +217,20 @@ impl Recipe {
     }
 }
 
-pub fn validate_game_id(id: &str) -> Result<()> {
+/// Shared safe identifier validator for game IDs, engine IDs, and backend versions.
+pub fn validate_id(id: &str) -> bool {
     let valid_len = !id.is_empty() && id.len() <= 64;
     let valid_chars = id
         .bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
-    let safe_dots = !id.starts_with('.') && !id.contains("..");
+    let safe_prefix = !id.starts_with('.') && !id.starts_with('-');
+    let safe_dots = !id.contains("..");
 
-    if valid_len && valid_chars && safe_dots {
+    valid_len && valid_chars && safe_prefix && safe_dots
+}
+
+pub fn validate_game_id(id: &str) -> Result<()> {
+    if validate_id(id) {
         Ok(())
     } else {
         Err(PhotonError::InvalidGameId(id.to_string()))
@@ -267,6 +320,17 @@ WINEDLLOVERRIDES = "d3dcompiler_47=n,b"
         let recipe = Recipe::parse_toml(toml).expect("valid recipe");
         assert_eq!(recipe.schema_version, 1);
         assert_eq!(recipe.game.id, "superposition");
+        assert_eq!(recipe.game.name.as_deref(), Some("Unigine Superposition"));
+        assert_eq!(
+            recipe.game.exe,
+            "C:\\Program Files\\Unigine\\Superposition\\bin\\superposition.exe"
+        );
+        assert_eq!(recipe.game.args, vec!["-mode", "dx11"]);
+        assert_eq!(
+            recipe.game.workdir.as_deref(),
+            Some("C:\\Program Files\\Unigine\\Superposition\\bin")
+        );
+        assert_eq!(recipe.engine.wine, "wine-staging-11.23");
         assert_eq!(recipe.engine.sync, SyncMode::Msync);
         assert_eq!(recipe.graphics.backend, GraphicsBackendKind::Dxmt);
         assert_eq!(recipe.graphics.version.as_deref(), Some("v0.81"));
@@ -277,6 +341,22 @@ WINEDLLOVERRIDES = "d3dcompiler_47=n,b"
         assert_eq!(
             recipe.env.get("WINEDLLOVERRIDES").map(String::as_str),
             Some("d3dcompiler_47=n,b")
+        );
+        assert_eq!(
+            recipe
+                .process_overrides
+                .args
+                .get("steamwebhelper.exe")
+                .map(Vec::as_slice),
+            Some(&["-no-cef-sandbox".to_string()][..])
+        );
+        assert_eq!(
+            recipe
+                .process_overrides
+                .dll_overrides
+                .get("launcher.exe")
+                .map(String::as_str),
+            Some("d3d11=b")
         );
     }
 
@@ -334,11 +414,86 @@ backend = "builtin"
 
     #[test]
     fn rejects_invalid_game_ids() {
-        for bad in ["", "../etc", ".hidden", "BadCase", "a..b", "with space"] {
+        for bad in ["", "../etc", ".hidden", "-leading-dash", "BadCase", "a..b", "with space"] {
             let err = validate_game_id(bad).expect_err("should reject invalid id");
             assert!(
                 matches!(err, PhotonError::InvalidGameId(_)),
                 "expected InvalidGameId for {bad:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_whitespace_dxmt_version_and_unsafe_engine_ids() {
+        let whitespace_ver = r#"
+schema_version = 1
+[game]
+id = "demo"
+exe = "demo.exe"
+[engine]
+wine = "wine-staging-11.23"
+[graphics]
+backend = "dxmt"
+version = "   "
+"#;
+        assert!(matches!(
+            Recipe::parse_toml(whitespace_ver),
+            Err(PhotonError::InvalidRecipe(_))
+        ));
+
+        let traversal_wine = r#"
+schema_version = 1
+[game]
+id = "demo"
+exe = "demo.exe"
+[engine]
+wine = "../escape"
+[graphics]
+backend = "builtin"
+"#;
+        assert!(matches!(
+            Recipe::parse_toml(traversal_wine),
+            Err(PhotonError::InvalidRecipe(_))
+        ));
+
+        let traversal_dxmt = r#"
+schema_version = 1
+[game]
+id = "demo"
+exe = "demo.exe"
+[engine]
+wine = "wine-staging-11.23"
+[graphics]
+backend = "dxmt"
+version = "../v0.81"
+"#;
+        assert!(matches!(
+            Recipe::parse_toml(traversal_dxmt),
+            Err(PhotonError::InvalidRecipe(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_protected_env_keys() {
+        for key in PROTECTED_ENV_KEYS {
+            let toml = format!(
+                r#"
+schema_version = 1
+[game]
+id = "demo"
+exe = "demo.exe"
+[engine]
+wine = "wine-staging-11.23"
+[graphics]
+backend = "builtin"
+[env]
+{key} = "override"
+"#
+            );
+            let err = Recipe::parse_toml(&toml).expect_err("should reject protected env key");
+            assert!(
+                matches!(err, PhotonError::InvalidRecipe(ref m) if m.contains("protected")),
+                "unexpected error for {key}: {err:?}"
             );
         }
     }

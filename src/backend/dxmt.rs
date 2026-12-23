@@ -18,8 +18,28 @@ impl DxmtBackend {
     }
 }
 
-fn copy_matching_files_with_backup(src_dir: &Path, dst_dir: &Path, ext: &str) -> Result<usize> {
-    if !src_dir.is_dir() || !dst_dir.is_dir() {
+fn copy_matching_files_with_backup(
+    src_dir: &Path,
+    dst_dir: &Path,
+    ext: &str,
+    required: bool,
+) -> Result<usize> {
+    if !src_dir.is_dir() {
+        if required {
+            return Err(PhotonError::InvalidRecipe(format!(
+                "required DXMT source directory missing: {}",
+                src_dir.display()
+            )));
+        }
+        return Ok(0);
+    }
+    if !dst_dir.is_dir() {
+        if required {
+            return Err(PhotonError::InvalidRecipe(format!(
+                "required target directory missing: {}",
+                dst_dir.display()
+            )));
+        }
         return Ok(0);
     }
 
@@ -49,14 +69,22 @@ fn copy_matching_files_with_backup(src_dir: &Path, dst_dir: &Path, ext: &str) ->
         let file_name = entry.file_name();
         let dst_file = dst_dir.join(&file_name);
 
-        if dst_file.exists() {
-            let bak_name = format!("{}.bak", file_name.to_string_lossy());
-            let bak_file = dst_dir.join(bak_name);
-            if !bak_file.exists() {
-                fs::copy(&dst_file, &bak_file).map_err(|source| PhotonError::Io {
-                    path: bak_file,
+        if let Ok(meta) = fs::symlink_metadata(&dst_file) {
+            if meta.file_type().is_symlink() {
+                // Never write through a symlink to an external file!
+                fs::remove_file(&dst_file).map_err(|source| PhotonError::Io {
+                    path: dst_file.clone(),
                     source,
                 })?;
+            } else {
+                let bak_name = format!("{}.bak", file_name.to_string_lossy());
+                let bak_file = dst_dir.join(bak_name);
+                if !bak_file.exists() {
+                    fs::copy(&dst_file, &bak_file).map_err(|source| PhotonError::Io {
+                        path: bak_file,
+                        source,
+                    })?;
+                }
             }
         }
 
@@ -66,6 +94,13 @@ fn copy_matching_files_with_backup(src_dir: &Path, dst_dir: &Path, ext: &str) ->
         })?;
         strip_quarantine(&dst_file);
         copied += 1;
+    }
+
+    if required && copied == 0 {
+        return Err(PhotonError::InvalidRecipe(format!(
+            "no *.{ext} files found in required DXMT directory: {}",
+            src_dir.display()
+        )));
     }
 
     Ok(copied)
@@ -80,16 +115,56 @@ impl GraphicsBackend for DxmtBackend {
         format!("dxmt-{}", self.version)
     }
 
+    fn stamp(&self) -> Result<String> {
+        let mut lines = vec![format!("dxmt_version={}", self.version)];
+        let manifest = self.dxmt_root.join(crate::engine::ENGINE_MANIFEST);
+        if manifest.is_file() {
+            let content = fs::read_to_string(&manifest).map_err(|source| PhotonError::Io {
+                path: manifest,
+                source,
+            })?;
+            lines.push(content);
+        }
+
+        for sub in ["x86_64-unix", "x86_64-windows", "i386-windows"] {
+            let dir = self.dxmt_root.join(sub);
+            if !dir.is_dir() {
+                continue;
+            }
+            let mut entries: Vec<String> = Vec::new();
+            for entry in fs::read_dir(&dir).map_err(|source| PhotonError::Io {
+                path: dir.clone(),
+                source,
+            })? {
+                let entry = entry.map_err(|source| PhotonError::Io {
+                    path: dir.clone(),
+                    source,
+                })?;
+                let meta = entry.metadata().map_err(|source| PhotonError::Io {
+                    path: entry.path(),
+                    source,
+                })?;
+                if meta.is_file() {
+                    entries.push(format!(
+                        "{sub}/{}={}",
+                        entry.file_name().to_string_lossy(),
+                        meta.len()
+                    ));
+                }
+            }
+            entries.sort();
+            lines.extend(entries);
+        }
+
+        Ok(lines.join("\n"))
+    }
+
     fn check_wine_compatibility(&self, wine: &WineEngine) -> Result<()> {
         if wine.supports_dxmt_metal_view {
             return Ok(());
         }
 
-        let required = DXMT_REQUIRED_MACDRV_SYMBOLS
-            .iter()
-            .map(|b| String::from_utf8_lossy(b))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let required = DXMT_REQUIRED_MACDRV_SYMBOLS.join(", ");
         Err(PhotonError::IncompatibleEngine(format!(
             "wine engine '{}' lacks DXMT Metal view support in winemac.so (requires symbols: {required})",
             wine.id
@@ -99,30 +174,32 @@ impl GraphicsBackend for DxmtBackend {
     fn install_to_overlay(&self, overlay_wine_root: &Path) -> Result<()> {
         let unix_src = self.dxmt_root.join("x86_64-unix");
         let unix_dst = overlay_wine_root.join("lib/wine/x86_64-unix");
-        copy_matching_files_with_backup(&unix_src, &unix_dst, "so")?;
+        copy_matching_files_with_backup(&unix_src, &unix_dst, "so", true)?;
 
         let win64_src = self.dxmt_root.join("x86_64-windows");
         let win64_dst = overlay_wine_root.join("lib/wine/x86_64-windows");
-        copy_matching_files_with_backup(&win64_src, &win64_dst, "dll")?;
+        copy_matching_files_with_backup(&win64_src, &win64_dst, "dll", true)?;
 
         let win32_src = self.dxmt_root.join("i386-windows");
         let win32_dst = overlay_wine_root.join("lib/wine/i386-windows");
         if win32_src.is_dir() && win32_dst.is_dir() {
-            copy_matching_files_with_backup(&win32_src, &win32_dst, "dll")?;
+            copy_matching_files_with_backup(&win32_src, &win32_dst, "dll", false)?;
         }
 
         Ok(())
     }
 
-    fn install_to_prefix(&self, prefix_dir: &Path, _arch: PrefixArch) -> Result<()> {
+    fn install_to_prefix(&self, prefix_dir: &Path, arch: PrefixArch) -> Result<()> {
         let win64_src = self.dxmt_root.join("x86_64-windows");
         let system32 = prefix_dir.join("drive_c/windows/system32");
-        copy_matching_files_with_backup(&win64_src, &system32, "dll")?;
+        copy_matching_files_with_backup(&win64_src, &system32, "dll", true)?;
 
-        let win32_src = self.dxmt_root.join("i386-windows");
-        let syswow64 = prefix_dir.join("drive_c/windows/syswow64");
-        if win32_src.is_dir() && syswow64.is_dir() {
-            copy_matching_files_with_backup(&win32_src, &syswow64, "dll")?;
+        if arch == PrefixArch::Wow64 || prefix_dir.join("drive_c/windows/syswow64").is_dir() {
+            let win32_src = self.dxmt_root.join("i386-windows");
+            let syswow64 = prefix_dir.join("drive_c/windows/syswow64");
+            if win32_src.is_dir() && syswow64.is_dir() {
+                copy_matching_files_with_backup(&win32_src, &syswow64, "dll", false)?;
+            }
         }
 
         Ok(())
@@ -245,6 +322,18 @@ mod tests {
             b"orig-so"
         );
         assert_eq!(
+            fs::read(overlay_tmp.path().join("lib/wine/x86_64-windows/d3d11.dll")).unwrap(),
+            b"new-d3d11-64"
+        );
+        assert_eq!(
+            fs::read(overlay_tmp.path().join("lib/wine/x86_64-windows/d3d11.dll.bak")).unwrap(),
+            b"orig-d3d11-64"
+        );
+        assert_eq!(
+            fs::read(overlay_tmp.path().join("lib/wine/i386-windows/d3d11.dll")).unwrap(),
+            b"new-d3d11-32"
+        );
+        assert_eq!(
             fs::read(overlay_tmp.path().join("lib/wine/i386-windows/d3d11.dll.bak")).unwrap(),
             b"orig-d3d11-32"
         );
@@ -265,5 +354,46 @@ mod tests {
             fs::read(prefix_tmp.path().join("drive_c/windows/syswow64/d3d11.dll.bak")).unwrap(),
             b"pfx-orig-32"
         );
+    }
+
+    #[test]
+    fn dxmt_errors_on_missing_required_dirs_or_empty_dir() {
+        let dxmt_tmp = TempDir::new().unwrap();
+        let overlay_tmp = TempDir::new().unwrap();
+        let backend = DxmtBackend::new("v0.81".to_string(), dxmt_tmp.path().to_path_buf());
+        assert!(matches!(
+            backend.install_to_overlay(overlay_tmp.path()),
+            Err(PhotonError::InvalidRecipe(_))
+        ));
+        assert!(matches!(
+            backend.install_to_prefix(overlay_tmp.path(), PrefixArch::Win64),
+            Err(PhotonError::InvalidRecipe(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dxmt_replaces_destination_symlink_without_mutating_target() {
+        let external = TempDir::new().unwrap();
+        let external_file = external.path().join("external.dll");
+        fs::write(&external_file, b"DO-NOT-TOUCH").unwrap();
+
+        let dxmt_tmp = TempDir::new().unwrap();
+        write_file(&dxmt_tmp.path().join("x86_64-windows/d3d11.dll"), b"new-dll");
+
+        let prefix_tmp = TempDir::new().unwrap();
+        let sys32 = prefix_tmp.path().join("drive_c/windows/system32");
+        fs::create_dir_all(&sys32).unwrap();
+        let dst_link = sys32.join("d3d11.dll");
+        std::os::unix::fs::symlink(&external_file, &dst_link).unwrap();
+
+        let backend = DxmtBackend::new("v0.81".to_string(), dxmt_tmp.path().to_path_buf());
+        backend
+            .install_to_prefix(prefix_tmp.path(), PrefixArch::Win64)
+            .expect("install should replace symlink cleanly");
+
+        assert!(!fs::symlink_metadata(&dst_link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&dst_link).unwrap(), b"new-dll");
+        assert_eq!(fs::read(&external_file).unwrap(), b"DO-NOT-TOUCH");
     }
 }
