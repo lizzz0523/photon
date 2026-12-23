@@ -400,6 +400,12 @@ pub fn ensure_base_prefix(
             ensure_crash_dialog_disabled(overlay, &staging_dir, paths)?;
         }
 
+        #[cfg(target_os = "macos")]
+        if let Err(err) = registry::ensure_macos_cjk_font_replacements(overlay, &staging_dir, paths)
+        {
+            warn!(error = %err, "failed to configure macOS CJK font replacements in base prefix");
+        }
+
         kill_wineserver(&overlay.wineserver_bin, &envs, &env_remove);
 
         let marker_content = format!("wine_id={wine_id}\nheadless_safe={headless_safe}\n");
@@ -1103,5 +1109,58 @@ mod tests {
 
         assert!(base_prefix_is_ready(&base, false));
         assert!(!base_prefix_is_ready(&base, true));
+    }
+
+    #[cfg(all(unix, target_os = "macos"))]
+    #[test]
+    fn ensure_base_prefix_invokes_cjk_font_replacements_non_fatally() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(tmp.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+
+        let calls_log = tmp.path().join("base_wine_calls.log");
+        let fake_wine = tmp.path().join("mock_wine.sh");
+        let fake_srv = tmp.path().join("mock_srv.sh");
+        // Succeeds on `wineboot -u` (writing system.reg with STHeiti), fails on `reg add` for CJK fonts.
+        fs::write(
+            &fake_wine,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$1\" = \"wineboot\" ]; then\n\
+                   printf 'WINE REGISTRY Version 2\\n[Software\\\\\\\\Microsoft\\\\\\\\Windows NT\\\\\\\\CurrentVersion\\\\\\\\Fonts]\\n\"STHeiti (TrueType)\"=\"STXIHEI.ttf\"\\n' > \"$WINEPREFIX/system.reg\"\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"reg\" ]; then\n\
+                   exit 1\n\
+                 fi\n\
+                 exit 0\n",
+                calls_log.display()
+            ),
+        )
+        .unwrap();
+        fs::write(&fake_srv, "#!/bin/sh\nexit 0\n").unwrap();
+        for s in [&fake_wine, &fake_srv] {
+            let mut perms = fs::metadata(s).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(s, perms).unwrap();
+        }
+        let overlay = OverlayRuntime {
+            overlay_dir: tmp.path().to_path_buf(),
+            wine_root: tmp.path().to_path_buf(),
+            wine_bin: fake_wine,
+            wineserver_bin: fake_srv,
+        };
+
+        let base = ensure_base_prefix(&paths, &overlay, "cjk-mock", false)
+            .expect("CJK font replacement failure must be non-fatal in ensure_base_prefix");
+        assert!(base_prefix_is_ready(&base, false));
+        let calls = fs::read_to_string(&calls_log).unwrap();
+        assert!(
+            calls.contains(r"reg add HKCU\Software\Wine\Fonts\Replacements /v "),
+            "expected ensure_base_prefix to invoke CJK font replacements, calls:\n{calls}"
+        );
     }
 }

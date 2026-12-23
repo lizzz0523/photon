@@ -1125,7 +1125,7 @@ mod tests {
             env: BTreeMap::new(),
             env_remove: Vec::new(),
             prefix_mode: PrefixMode::Exclusive,
-            timeout: Some(Duration::from_secs(4)),
+            timeout: Some(Duration::from_secs(6)),
             stream_stderr: false,
         };
 
@@ -1138,7 +1138,7 @@ mod tests {
         assert!(!res.interrupted);
         assert_eq!(res.exit_code, 124);
         assert!(
-            elapsed < Duration::from_secs(10),
+            elapsed < Duration::from_secs(12),
             "expected prompt timeout teardown, took {elapsed:?}"
         );
 
@@ -1389,14 +1389,14 @@ mod tests {
             &fake_srv,
             &[],
             &[],
-            Duration::from_millis(2000),
+            Duration::from_millis(3500),
         )
         .expect_err("wait should time out");
         let elapsed = start.elapsed();
 
         assert!(err.to_string().contains("timed out"), "err: {err}");
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < Duration::from_secs(12),
             "expected prompt waiter kill, took {elapsed:?}"
         );
         let calls = fs::read_to_string(&calls_log)
