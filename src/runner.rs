@@ -207,6 +207,28 @@ pub fn resolve_workdir(
     Ok(Some(absolutize_if_relative(Path::new(raw))?))
 }
 
+fn merge_dyld_fallback_library_path(backend_val: &str, user_val: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut has_usr_lib = false;
+    for raw in backend_val.split(':').chain(user_val.split(':')) {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "/usr/lib" {
+            has_usr_lib = true;
+            continue;
+        }
+        if !parts.iter().any(|p| p == entry) {
+            parts.push(entry.to_string());
+        }
+    }
+    if has_usr_lib {
+        parts.push("/usr/lib".to_string());
+    }
+    parts.join(":")
+}
+
 fn push_remove_unique(list: &mut Vec<String>, key: &str) {
     if !list.iter().any(|existing| existing == key) {
         list.push(key.to_string());
@@ -340,7 +362,20 @@ pub fn build_launch_plan(
     // HUD & backend environment (CLI --hud/--no-hud always wins over recipe).
     let effective_hud = opts.hud.unwrap_or(recipe.graphics.hud);
     for (k, v) in backend.env_vars(paths, effective_hud) {
-        env.insert(k, v);
+        if k == "DYLD_FALLBACK_LIBRARY_PATH" {
+            let existing_key = env
+                .keys()
+                .find(|ek| ek.eq_ignore_ascii_case("DYLD_FALLBACK_LIBRARY_PATH"))
+                .cloned();
+            let user_val = existing_key.as_deref().and_then(|ek| env.remove(ek));
+            let merged = match user_val.as_deref() {
+                Some(u) if !u.trim().is_empty() => merge_dyld_fallback_library_path(&v, u),
+                _ => v,
+            };
+            env.insert(k, merged);
+        } else {
+            env.insert(k, v);
+        }
     }
     if !effective_hud {
         env.remove("MTL_HUD_ENABLED");
@@ -1419,6 +1454,54 @@ mod tests {
         );
         assert_eq!(resolve_winedebug("+tid,err+seh").unwrap(), "+tid,err+seh");
         assert!(resolve_winedebug("bogus").is_err());
+    }
+
+    #[test]
+    fn d3dmetal_merges_backend_and_user_dyld_fallback_library_path() {
+        use crate::backend::d3dmetal::D3dMetalBackend;
+        use crate::engine::{D3dMetalEngine, EngineKind};
+
+        let tmp = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(tmp.path()), None, None, None, None).unwrap();
+        let ext_dir = tmp.path().join("gptk/redist/lib/external");
+        let win64_dir = tmp.path().join("gptk/redist/lib/wine/x86_64-windows");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::create_dir_all(&win64_dir).unwrap();
+
+        let backend = D3dMetalBackend::new(D3dMetalEngine {
+            id: "gptk-3.0".to_string(),
+            kind: EngineKind::D3dmetal,
+            version: "3.0".to_string(),
+            source_path: tmp.path().join("gptk"),
+            external_dir: ext_dir.clone(),
+            wine_x64_dir: win64_dir,
+            dll_files: vec!["d3d12.dll".to_string(), "d3d11.dll".to_string(), "dxgi.dll".to_string()],
+        });
+
+        let mut recipe = base_recipe(SyncMode::Auto, true);
+        recipe.graphics.backend = GraphicsBackendKind::D3dmetal;
+        recipe.graphics.version = Some("gptk-3.0".to_string());
+        recipe.env.insert(
+            "DYLD_FALLBACK_LIBRARY_PATH".to_string(),
+            format!("/custom/lib:{}:/usr/lib:/custom/lib", ext_dir.display()),
+        );
+
+        let plan = build_launch_plan(
+            &paths,
+            &recipe,
+            &mock_wine(true, true),
+            &backend,
+            mock_targets(),
+            &RunOptions::default(),
+        )
+        .unwrap();
+
+        let expected = format!("{}:/custom/lib:/usr/lib", ext_dir.display());
+        assert_eq!(
+            plan.env.get("DYLD_FALLBACK_LIBRARY_PATH").map(String::as_str),
+            Some(expected.as_str())
+        );
+        assert_eq!(plan.env.get("MTL_HUD_ENABLED").map(String::as_str), Some("1"));
     }
 
     #[test]
