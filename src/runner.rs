@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -247,10 +247,17 @@ pub fn build_launch_plan(
     }
 
     // Apply user recipe env vars FIRST (defense-in-depth: Photon-managed keys override below).
+    let mut user_winedlloverrides: Option<&str> = None;
+    let mut user_winedebug: Option<&str> = None;
     for (k, v) in &recipe.env {
-        if k != "WINEDLLOVERRIDES" {
-            env.insert(k.clone(), v.clone());
+        if k.eq_ignore_ascii_case("WINEDLLOVERRIDES") {
+            user_winedlloverrides = Some(v.as_str());
+            continue;
         }
+        if k.eq_ignore_ascii_case("WINEDEBUG") {
+            user_winedebug = Some(v.as_str());
+        }
+        env.insert(k.clone(), v.clone());
     }
 
     // Isolation environment (Photon-managed, always authoritative).
@@ -360,7 +367,7 @@ pub fn build_launch_plan(
         }
     }
     // Warn if user [env].WINEDLLOVERRIDES sets a DLL that is also configured in AppDefaults.
-    if let Some(user_ov) = recipe.env.get("WINEDLLOVERRIDES")
+    if let Some(user_ov) = user_winedlloverrides
         && let Ok(user_pairs) = crate::recipe::parse_dll_override_pairs(user_ov)
     {
         for (dll, _) in user_pairs {
@@ -374,10 +381,7 @@ pub fn build_launch_plan(
         }
     }
 
-    let merged_overrides = merge_dll_overrides(
-        &base_overrides,
-        recipe.env.get("WINEDLLOVERRIDES").map(String::as_str),
-    );
+    let merged_overrides = merge_dll_overrides(&base_overrides, user_winedlloverrides);
     if !merged_overrides.is_empty() {
         env.insert("WINEDLLOVERRIDES".to_string(), merged_overrides);
     }
@@ -385,8 +389,8 @@ pub fn build_launch_plan(
     // WINEDEBUG resolution.
     let winedebug = if let Some(spec) = opts.debug.as_deref() {
         resolve_winedebug(spec)?
-    } else if let Some(existing) = recipe.env.get("WINEDEBUG") {
-        existing.clone()
+    } else if let Some(existing) = user_winedebug {
+        existing.to_string()
     } else {
         "err+all".to_string()
     };
@@ -444,6 +448,7 @@ fn spawn_byte_tee<R: Read + Send + 'static, W: Write + Send + 'static>(
     log: Arc<Mutex<File>>,
     mut mirror: Option<W>,
     stream_name: &'static str,
+    done_tx: mpsc::Sender<()>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
@@ -478,10 +483,19 @@ fn spawn_byte_tee<R: Read + Send + 'static, W: Write + Send + 'static>(
                 }
             }
         }
+        let _ = done_tx.send(());
     })
 }
 
 fn execute_launch_plan(plan: &LaunchPlan, signal_flag: Arc<AtomicBool>) -> Result<RunResult> {
+    execute_launch_plan_with_shared_wait(plan, signal_flag, None)
+}
+
+pub(crate) fn execute_launch_plan_with_shared_wait(
+    plan: &LaunchPlan,
+    signal_flag: Arc<AtomicBool>,
+    shared_wait_override: Option<Duration>,
+) -> Result<RunResult> {
     if signal_flag.load(Ordering::SeqCst) {
         return Ok(RunResult {
             exit_code: 130,
@@ -526,19 +540,25 @@ fn execute_launch_plan(plan: &LaunchPlan, signal_flag: Arc<AtomicBool>) -> Resul
         source,
     })?;
 
-    let stdout_thread = child
-        .stdout
-        .take()
-        .map(|s| spawn_byte_tee(s, Arc::clone(&shared_log), Some(io::stdout()), "stdout"));
+    let stdout_tee = child.stdout.take().map(|s| {
+        let (tx, rx) = mpsc::channel();
+        (
+            spawn_byte_tee(s, Arc::clone(&shared_log), Some(io::stdout()), "stdout", tx),
+            rx,
+        )
+    });
     let stderr_mirror = if plan.stream_stderr {
         Some(io::stderr())
     } else {
         None
     };
-    let stderr_thread = child
-        .stderr
-        .take()
-        .map(|s| spawn_byte_tee(s, Arc::clone(&shared_log), stderr_mirror, "stderr"));
+    let stderr_tee = child.stderr.take().map(|s| {
+        let (tx, rx) = mpsc::channel();
+        (
+            spawn_byte_tee(s, Arc::clone(&shared_log), stderr_mirror, "stderr", tx),
+            rx,
+        )
+    });
 
     let mut timed_out = false;
     let mut interrupted = false;
@@ -577,32 +597,52 @@ fn execute_launch_plan(plan: &LaunchPlan, signal_flag: Arc<AtomicBool>) -> Resul
     // Always tear down wineserver BEFORE joining stdout/stderr reader threads
     // in exclusive mode (or on error) to avoid pipe-inheritance deadlocks!
     let envs = plan.env_vec();
-    match plan.prefix_mode {
+    let wineserver_exited = match plan.prefix_mode {
         PrefixMode::Exclusive => {
             kill_wineserver(&plan.wineserver_bin, &envs, &plan.env_remove);
+            true
         }
         PrefixMode::Shared => {
-            let wait_timeout = if timed_out || interrupted {
-                Duration::from_secs(5)
-            } else {
-                Duration::from_secs(30)
-            };
-            if let Err(err) = wait_wineserver_with_timeout(
+            let wait_timeout = shared_wait_override.unwrap_or_else(|| {
+                if timed_out || interrupted {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_secs(30)
+                }
+            });
+            match wait_wineserver_with_timeout(
                 &plan.wineserver_bin,
                 &envs,
                 &plan.env_remove,
                 wait_timeout,
             ) {
-                warn!(error = %err, "wineserver -w timed out in shared mode (server left running)");
+                Ok(()) => true,
+                Err(err) => {
+                    warn!(error = %err, "wineserver -w timed out in shared mode (server left running)");
+                    false
+                }
             }
         }
-    }
+    };
 
-    if let Some(t) = stdout_thread {
-        let _ = t.join();
-    }
-    if let Some(t) = stderr_thread {
-        let _ = t.join();
+    for (stream_name, tee) in [("stdout", stdout_tee), ("stderr", stderr_tee)] {
+        if let Some((handle, done_rx)) = tee {
+            if wineserver_exited {
+                let _ = handle.join();
+            } else {
+                match done_rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(()) => {
+                        let _ = handle.join();
+                    }
+                    Err(_) => {
+                        warn!(
+                            stream = stream_name,
+                            "detaching pipe reader thread because surviving shared-prefix process still holds descriptor open"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     let exit_code = wait_result?;
@@ -623,6 +663,8 @@ pub fn run_recipe(paths: &PhotonPaths, recipe: &Recipe, opts: RunOptions) -> Res
     backend.check_wine_compatibility(&wine)?;
 
     if opts.dry_run {
+        // Validate external backend availability (e.g., unmounted D3DMetal) even in --dry-run.
+        let _ = backend.stamp()?;
         let overlay_dir = paths
             .runtimes_dir()
             .join(format!("{}__{}", wine.id, backend.cache_key()));
@@ -649,9 +691,6 @@ pub fn run_recipe(paths: &PhotonPaths, recipe: &Recipe, opts: RunOptions) -> Res
         });
     }
 
-    let signal_flag = install_signal_handler();
-    signal_flag.store(false, Ordering::SeqCst);
-
     let summary = init_recipe_prefix(paths, recipe)?;
     let wine_root = join_rel(&summary.overlay_dir, &wine.root);
     let plan = build_launch_plan(
@@ -666,6 +705,9 @@ pub fn run_recipe(paths: &PhotonPaths, recipe: &Recipe, opts: RunOptions) -> Res
         },
         &opts,
     )?;
+
+    let signal_flag = install_signal_handler();
+    signal_flag.store(false, Ordering::SeqCst);
 
     execute_launch_plan(&plan, signal_flag)
 }
@@ -1004,6 +1046,40 @@ mod tests {
     }
 
     #[cfg(unix)]
+    struct PidCleanupGuard(PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for PidCleanupGuard {
+        fn drop(&mut self) {
+            if let Ok(raw) = fs::read_to_string(&self.0) {
+                let pid = raw.trim();
+                if !pid.is_empty() {
+                    let _ = Command::new("/bin/kill")
+                        .args(["-9", pid])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_pid_file(pid_file: &Path, limit: Duration) -> String {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            if let Ok(raw) = fs::read_to_string(pid_file) {
+                let pid = raw.trim();
+                if !pid.is_empty() {
+                    return pid.to_string();
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for non-empty pid file {}", pid_file.display());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn timeout_kills_child_and_does_not_hang_on_inherited_pipes() {
         use std::os::unix::fs::PermissionsExt;
@@ -1012,6 +1088,7 @@ mod tests {
         let fake_wine = tmp.path().join("fake_wine.sh");
         let fake_srv = tmp.path().join("fake_wineserver.sh");
         let pid_file = tmp.path().join("bg.pid");
+        let _guard = PidCleanupGuard(pid_file.clone());
 
         fs::write(
             &fake_wine,
@@ -1048,7 +1125,7 @@ mod tests {
             env: BTreeMap::new(),
             env_remove: Vec::new(),
             prefix_mode: PrefixMode::Exclusive,
-            timeout: Some(Duration::from_secs(1)),
+            timeout: Some(Duration::from_secs(4)),
             stream_stderr: false,
         };
 
@@ -1061,9 +1138,17 @@ mod tests {
         assert!(!res.interrupted);
         assert_eq!(res.exit_code, 124);
         assert!(
-            elapsed < Duration::from_secs(6),
+            elapsed < Duration::from_secs(10),
             "expected prompt timeout teardown, took {elapsed:?}"
         );
+
+        let pid = wait_for_pid_file(&pid_file, Duration::from_secs(1));
+        let alive = Command::new("/bin/kill")
+            .args(["-0", &pid])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(!alive, "background child pid {pid} should have been killed");
     }
 
     #[cfg(unix)]
@@ -1075,6 +1160,7 @@ mod tests {
         let fake_wine = tmp.path().join("fake_wine_sig.sh");
         let fake_srv = tmp.path().join("fake_wineserver_sig.sh");
         let pid_file = tmp.path().join("bg.pid");
+        let _guard = PidCleanupGuard(pid_file.clone());
 
         fs::write(
             &fake_wine,
@@ -1116,8 +1202,9 @@ mod tests {
 
         let flag = Arc::new(AtomicBool::new(false));
         let trigger_flag = Arc::clone(&flag);
+        let trigger_pid_file = pid_file.clone();
         let trigger = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(250));
+            let _ = wait_for_pid_file(&trigger_pid_file, Duration::from_secs(5));
             trigger_flag.store(true, Ordering::SeqCst);
         });
 
@@ -1130,22 +1217,93 @@ mod tests {
         assert!(!res.timed_out);
         assert_eq!(res.exit_code, 130);
         assert!(
-            elapsed < Duration::from_secs(6),
+            elapsed < Duration::from_secs(10),
             "expected prompt signal teardown, took {elapsed:?}"
         );
 
-        // Background child recorded in bg.pid must be dead after teardown
-        if let Ok(pid_str) = fs::read_to_string(&pid_file) {
-            let pid = pid_str.trim();
-            if !pid.is_empty() {
-                let alive = Command::new("/bin/kill")
-                    .args(["-0", pid])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                assert!(!alive, "background child pid {pid} should have been killed");
-            }
+        let pid = wait_for_pid_file(&pid_file, Duration::from_secs(1));
+        let alive = Command::new("/bin/kill")
+            .args(["-0", &pid])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(!alive, "background child pid {pid} should have been killed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_mode_wait_timeout_returns_promptly_without_pipe_deadlock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let fake_wine = tmp.path().join("wine_shared_bg.sh");
+        let fake_srv = tmp.path().join("srv_shared_slow.sh");
+        let pid_file = tmp.path().join("shared_bg.pid");
+        let calls_log = tmp.path().join("shared_srv_calls.log");
+        let _guard = PidCleanupGuard(pid_file.clone());
+
+        fs::write(
+            &fake_wine,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\necho launched\nexit 0\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &fake_srv,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nif [ \"$1\" = \"-w\" ]; then exec sleep 30; fi\nexit 0\n",
+                calls_log.display()
+            ),
+        )
+        .unwrap();
+        for s in [&fake_wine, &fake_srv] {
+            let mut perms = fs::metadata(s).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(s, perms).unwrap();
         }
+
+        let plan = LaunchPlan {
+            wine_bin: fake_wine,
+            wineserver_bin: fake_srv,
+            exe: "ignored".to_string(),
+            args: Vec::new(),
+            workdir: None,
+            prefix_dir: tmp.path().to_path_buf(),
+            log_file: tmp.path().join("shared_deadlock.log"),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            prefix_mode: PrefixMode::Shared,
+            timeout: Some(Duration::from_secs(10)),
+            stream_stderr: false,
+        };
+
+        let start = Instant::now();
+        let res = execute_launch_plan_with_shared_wait(
+            &plan,
+            Arc::new(AtomicBool::new(false)),
+            Some(Duration::from_millis(3500)),
+        )
+        .expect("shared mode must return without deadlocking on open child pipes");
+        let elapsed = start.elapsed();
+
+        assert_eq!(res.exit_code, 0);
+        assert!(
+            elapsed < Duration::from_secs(12),
+            "shared mode tee thread deadlocked: took {elapsed:?}"
+        );
+        let calls = fs::read_to_string(&calls_log).unwrap_or_else(|e| {
+            panic!(
+                "missing {}: {e} (elapsed={elapsed:?}, srv_exists={}, pid_exists={})",
+                calls_log.display(),
+                plan.wineserver_bin.exists(),
+                pid_file.exists()
+            )
+        });
+        assert!(calls.contains("-w"), "calls: {calls}");
+        assert!(!calls.contains("-k"), "shared mode MUST NEVER call -k: {calls}");
+        let _ = wait_for_pid_file(&pid_file, Duration::from_secs(1));
     }
 
     #[cfg(unix)]

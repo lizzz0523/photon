@@ -216,7 +216,7 @@ impl RecipeTemplate {
         self.validate()?;
         let abs_dir = absolutize_if_relative(game_dir)?;
         let exe = abs_dir
-            .join(self.game.exe_rel.replace('\\', "/"))
+            .join(self.game.exe_rel.trim().replace('\\', "/"))
             .display()
             .to_string();
         let workdir = self
@@ -321,6 +321,16 @@ const MAX_REMOTE_RECIPE_BYTES: u64 = 4 * 1024 * 1024;
 fn fetch_source_bytes(source: &str, rel_path: &str, use_proxy: bool) -> Result<Vec<u8>> {
     validate_safe_rel_path(rel_path, "source rel_path")?;
     if is_http_source(source) {
+        if let Some(rest) = source.strip_prefix("http://") {
+            let host = rest.split(['/', ':', '?']).next().unwrap_or("");
+            let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+            if !is_loopback {
+                warn!(
+                    source = %source,
+                    "fetching community recipes over plain HTTP (prefer HTTPS)"
+                );
+            }
+        }
         let base = source.trim_end_matches('/');
         let url = format!("{base}/{rel_path}");
         let mut builder = ureq::Agent::config_builder()

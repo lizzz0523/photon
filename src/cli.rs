@@ -27,7 +27,7 @@ use crate::prefix::{
     PREFIX_MANIFEST, PrefixMetadata, init_recipe_prefix_with_deps, remove_prefix, reset_prefix,
 };
 use crate::recipe::{GraphicsBackendKind, Recipe, validate_game_id};
-use crate::runner::{RunOptions, install_signal_handler, run_recipe};
+use crate::runner::{RunOptions, run_recipe};
 use crate::tui::run_tui;
 
 #[derive(Debug, Parser)]
@@ -300,7 +300,6 @@ pub enum SnapshotCommands {
 }
 
 pub fn run() -> Result<()> {
-    let _ = install_signal_handler();
     let cli = Cli::parse();
 
     match cli.command {
@@ -1001,7 +1000,8 @@ fn format_paths_text(paths: &PhotonPaths) -> String {
          dxmt_cache:    {}\n\
          logs_dir:      {}\n\
          tmp_dir:       {}\n\
-         tools_dir:     {}\n",
+         tools_dir:     {}\n\
+         community_dir: {}\n",
         paths.config_dir.display(),
         paths.data_dir.display(),
         paths.cache_dir.display(),
@@ -1017,6 +1017,7 @@ fn format_paths_text(paths: &PhotonPaths) -> String {
         paths.logs_dir().display(),
         paths.tmp_dir().display(),
         paths.tools_dir().display(),
+        paths.community_cache_dir().display(),
     )
 }
 
@@ -1074,6 +1075,10 @@ pub(crate) fn format_paths_json(paths: &PhotonPaths) -> String {
         field("logs_dir", paths.logs_dir().display().to_string()),
         field("tmp_dir", paths.tmp_dir().display().to_string()),
         field("tools_dir", paths.tools_dir().display().to_string()),
+        field(
+            "community_cache_dir",
+            paths.community_cache_dir().display().to_string(),
+        ),
     ];
     format!("{{\n{}\n}}\n", lines.join(",\n"))
 }
@@ -1219,6 +1224,20 @@ mod tests {
             details: "interrupted".to_string(),
         };
         assert_eq!(err_130.exit_code(), 130);
+        let err_0 = PhotonError::ExitStatus {
+            code: 0,
+            details: "zero clamped".to_string(),
+        };
+        assert_eq!(err_0.exit_code(), 1);
+        let err_300 = PhotonError::ExitStatus {
+            code: 300,
+            details: "high clamped".to_string(),
+        };
+        assert_eq!(err_300.exit_code(), 255);
+        assert!(matches!(
+            Cli::try_parse_from(["photon", "tui"]).map(|c| c.command),
+            Ok(Commands::Tui)
+        ));
     }
 
     #[test]

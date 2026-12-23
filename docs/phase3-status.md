@@ -35,7 +35,7 @@ src/
 │   ├── registry.rs            # UTF-16LE/UTF-8 节感知 read_reg_value（支持 ']' 与 last-writer-wins）
 │   ├── appdefaults.rs         # AppDefaults 与 HKCU\Software\Wine\DllOverrides 默认值同步及过期键清理
 │   ├── snapshot.rs            # APFS CoW 快照 create/list/restore/rm 与事务性 prefix.toml 回滚
-│   └── deps.rs                # 零全局污染 winetricks 拉取、隔离环境变量、按依赖日志落盘与自动回滚快照
+│   └── deps.rs                # 零全局污染 winetricks 拉取、隔离环境变量、按依赖日志落盘与安装前自动快照和失败回滚指引
 └── runner.rs                  # AppDefaults/WINEDLLOVERRIDES 优先级分离、--override-exe、ctrlc、无死锁回收
 ```
 

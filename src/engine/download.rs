@@ -290,8 +290,9 @@ fn maybe_print_progress(
 fn validate_chunk_content_range(
     header: Option<&str>,
     expected_start: u64,
+    expected_end: u64,
     expected_total: u64,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<u64, String> {
     let raw = header.ok_or_else(|| "missing Content-Range header on HTTP 206".to_string())?;
     let parsed = parse_content_range_header(raw)
         .ok_or_else(|| format!("malformed Content-Range header '{raw}'"))?;
@@ -301,6 +302,12 @@ fn validate_chunk_content_range(
             parsed.start
         ));
     }
+    if parsed.end < expected_start || parsed.end > expected_end {
+        return Err(format!(
+            "Content-Range end out of bounds: expected {expected_start}..={expected_end}, got {}",
+            parsed.end
+        ));
+    }
     if let Some(total) = parsed.total
         && total != expected_total
     {
@@ -308,7 +315,7 @@ fn validate_chunk_content_range(
             "Content-Range total mismatch: expected {expected_total}, got {total}"
         ));
     }
-    Ok(())
+    Ok(parsed.end)
 }
 
 struct ChunkContext<'a> {
@@ -418,12 +425,21 @@ fn download_chunk_with_resume(ctx: &ChunkContext<'_>, spec: ChunkSpec) -> Result
             .headers()
             .get("content-range")
             .and_then(|v| v.to_str().ok());
-        if let Err(reason) = validate_chunk_content_range(cr_header, range_start, total_size) {
-            return Err(PhotonError::DownloadFailed {
-                url: url.to_string(),
-                details: format!("chunk {} invalid partial response: {reason}", spec.index),
-            });
-        }
+        let response_end = match validate_chunk_content_range(
+            cr_header,
+            range_start,
+            spec.end,
+            total_size,
+        ) {
+            Ok(end) => end,
+            Err(reason) => {
+                return Err(PhotonError::DownloadFailed {
+                    url: url.to_string(),
+                    details: format!("chunk {} invalid partial response: {reason}", spec.index),
+                });
+            }
+        };
+        let target_have = response_end - spec.start + 1;
 
         let mut file = OpenOptions::new()
             .create(true)
@@ -438,14 +454,14 @@ fn download_chunk_with_resume(ctx: &ChunkContext<'_>, spec: ChunkSpec) -> Result
         let mut buf = [0u8; 64 * 1024];
         let mut read_err: Option<String> = None;
 
-        while have < expected_len {
+        while have < target_have {
             if abort.load(Ordering::Relaxed) {
                 return Err(PhotonError::DownloadFailed {
                     url: url.to_string(),
                     details: "aborted due to failure in another download worker".to_string(),
                 });
             }
-            let remaining = (expected_len - have) as usize;
+            let remaining = (target_have - have) as usize;
             let to_read = remaining.min(buf.len());
             match reader.read(&mut buf[..to_read]) {
                 Ok(0) => {
@@ -483,6 +499,9 @@ fn download_chunk_with_resume(ctx: &ChunkContext<'_>, spec: ChunkSpec) -> Result
             }
             thread::sleep(Duration::from_millis((attempt as u64).min(5) * 150));
         }
+        // If `read_err.is_none()` and `have == target_have < expected_len`, the server
+        // legitimately returned a shorter HTTP 206 slice; loop advances cleanly without
+        // burning a retry attempt.
     }
 
     fs::rename(&part_tmp, &part_final).map_err(|source| PhotonError::Io {
@@ -831,7 +850,16 @@ fn download_single_stream(
 
         loop {
             match reader.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => {
+                    if let Some(cap) = size_cap
+                        && have < cap
+                    {
+                        stream_err = Some(format!(
+                            "premature EOF: got {have} of {cap} bytes"
+                        ));
+                    }
+                    break;
+                }
                 Ok(n) => {
                     let next_total = have.saturating_add(n as u64);
                     if let Some(cap) = size_cap
@@ -890,7 +918,7 @@ fn download_single_stream(
         &sha256,
         have,
         cfg.expected_sha256.as_deref(),
-        cfg.expected_size,
+        cfg.expected_size.or(size_cap),
         &cfg.url,
     ) {
         let _ = fs::remove_file(&tmp_path);
@@ -915,7 +943,7 @@ fn download_single_stream(
 }
 
 pub fn download_file(cfg: &DownloadConfig) -> Result<DownloadOutcome> {
-    if cfg.dest.is_file()
+    if fs::symlink_metadata(&cfg.dest).is_ok_and(|m| m.is_file())
         && let Some(expected) = cfg.expected_sha256.as_deref()
     {
         let existing_hash = compute_file_sha256(&cfg.dest)?;
@@ -990,24 +1018,186 @@ fn unwrap_single_top_dir(extract_dir: &Path) -> PathBuf {
     extract_dir.to_path_buf()
 }
 
-pub(crate) fn validate_tar_entries(listing: &str) -> Result<()> {
+fn is_safe_archive_path(entry: &str) -> bool {
+    if entry.is_empty() {
+        return false;
+    }
+    let path = Path::new(entry);
+    !path.is_absolute()
+        && !path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir))
+}
+
+fn target_stays_within_root(entry_path: &str, target: &str) -> bool {
+    if target.is_empty() || target.starts_with('/') || target.starts_with('\\') {
+        return false;
+    }
+    let mut depth: isize = 0;
+    if let Some(parent) = Path::new(entry_path).parent() {
+        for comp in parent.components() {
+            match comp {
+                Component::Normal(_) => depth += 1,
+                Component::CurDir => {}
+                _ => return false,
+            }
+        }
+    }
+    for comp in Path::new(target).components() {
+        match comp {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Extract the entry path portion of a `tar -tvf` line (supports both BSD and GNU formats).
+fn extract_verbose_tar_path(line: &str) -> Option<&str> {
+    // BSD: `lrwxr-xr-x  0 root wheel 0 Jan  1 00:00 path/to/file` (8 fields before path)
+    // GNU: `lrwxrwxrwx root/root 0 2025-01-01 00:00 path/to/file` (5 fields before path)
+    // Find the HH:MM (or 4-digit year in older BSD output) timestamp token.
+    let mut rest = line;
+    let mut idx = 0usize;
+    let mut tokens_seen = 0usize;
+    while !rest.is_empty() {
+        let ws = rest.len() - rest.trim_start().len();
+        idx += ws;
+        rest = &rest[ws..];
+        if rest.is_empty() {
+            break;
+        }
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let tok = &rest[..end];
+        tokens_seen += 1;
+        let tok_end = idx + end;
+        rest = &rest[end..];
+        idx = tok_end;
+
+        let is_time = tok.len() == 5
+            && tok.as_bytes()[2] == b':'
+            && tok.as_bytes()[0..2].iter().all(u8::is_ascii_digit)
+            && tok.as_bytes()[3..5].iter().all(u8::is_ascii_digit);
+        let is_year = tokens_seen >= 7 && tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit());
+        if (tokens_seen >= 5 && is_time) || is_year {
+            let path = rest.trim_start();
+            if !path.is_empty() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn validate_tar_verbose_listing(listing: &str) -> Result<()> {
     for raw in listing.lines() {
-        let entry = raw.trim();
-        if entry.is_empty() {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() {
             continue;
         }
-        let path = Path::new(entry);
-        if path.is_absolute()
-            || path
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::RootDir))
-        {
+        let Some(mode_char) = line.chars().next() else {
+            continue;
+        };
+        if line.contains(" link to ") {
             return Err(PhotonError::InvalidRecipe(format!(
-                "unsafe archive path entry rejected: '{entry}'"
+                "archive hardlink entry rejected: '{line}'"
             )));
+        }
+        match mode_char {
+            '-' | 'd' => {
+                let path = extract_verbose_tar_path(line).ok_or_else(|| {
+                    PhotonError::InvalidRecipe(format!(
+                        "could not parse tar verbose entry: '{line}'"
+                    ))
+                })?;
+                if !is_safe_archive_path(path) {
+                    return Err(PhotonError::InvalidRecipe(format!(
+                        "unsafe archive path entry rejected: '{path}'"
+                    )));
+                }
+            }
+            'l' => {
+                let path_part = extract_verbose_tar_path(line).ok_or_else(|| {
+                    PhotonError::InvalidRecipe(format!(
+                        "could not parse tar symlink entry: '{line}'"
+                    ))
+                })?;
+                let (entry_path, target) = path_part.split_once(" -> ").ok_or_else(|| {
+                    PhotonError::InvalidRecipe(format!(
+                        "malformed tar symlink entry: '{line}'"
+                    ))
+                })?;
+                if !is_safe_archive_path(entry_path) {
+                    return Err(PhotonError::InvalidRecipe(format!(
+                        "unsafe archive symlink path rejected: '{entry_path}'"
+                    )));
+                }
+                if !target_stays_within_root(entry_path, target) {
+                    return Err(PhotonError::InvalidRecipe(format!(
+                        "archive symlink escapes root: '{entry_path}' -> '{target}'"
+                    )));
+                }
+            }
+            _ => {
+                return Err(PhotonError::InvalidRecipe(format!(
+                    "disallowed tar entry type '{mode_char}' rejected: '{line}'"
+                )));
+            }
         }
     }
     Ok(())
+}
+
+/// Post-extract check ensuring no symlink inside `extract_dir` is absolute or escapes `extract_dir`.
+pub(crate) fn verify_extracted_symlinks_within(extract_dir: &Path) -> Result<()> {
+    fn walk(root: &Path, dir: &Path) -> Result<()> {
+        for entry in fs::read_dir(dir).map_err(|source| PhotonError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })? {
+            let entry = entry.map_err(|source| PhotonError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|source| PhotonError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&path).map_err(|source| PhotonError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                let rel_entry = path
+                    .strip_prefix(root)
+                    .map_err(|_| {
+                        PhotonError::InvalidRecipe(format!(
+                            "extracted symlink outside root: {}",
+                            path.display()
+                        ))
+                    })?
+                    .to_string_lossy();
+                let target_str = target.to_string_lossy();
+                if !target_stays_within_root(&rel_entry, &target_str) {
+                    return Err(PhotonError::InvalidRecipe(format!(
+                        "extracted symlink escapes root: '{rel_entry}' -> '{target_str}'"
+                    )));
+                }
+            } else if meta.is_dir() {
+                walk(root, &path)?;
+            }
+        }
+        Ok(())
+    }
+    walk(extract_dir, extract_dir)
 }
 
 pub fn install_engine(
@@ -1079,7 +1269,7 @@ pub fn install_engine(
 
     let install_res = (|| -> Result<String> {
         let list_out = Command::new("/usr/bin/tar")
-            .args(["-tf"])
+            .args(["-tvf"])
             .arg(&outcome.path)
             .output()
             .map_err(|source| PhotonError::Io {
@@ -1089,7 +1279,7 @@ pub fn install_engine(
         if !list_out.status.success() {
             let stderr = String::from_utf8_lossy(&list_out.stderr).trim().to_string();
             return Err(PhotonError::CommandFailed {
-                cmd: format!("/usr/bin/tar -tf {}", outcome.path.display()),
+                cmd: format!("/usr/bin/tar -tvf {}", outcome.path.display()),
                 details: if stderr.is_empty() {
                     format!("{}", list_out.status)
                 } else {
@@ -1097,14 +1287,14 @@ pub fn install_engine(
                 },
             });
         }
-        validate_tar_entries(&String::from_utf8_lossy(&list_out.stdout))?;
+        validate_tar_verbose_listing(&String::from_utf8_lossy(&list_out.stdout))?;
 
         let tar_out = Command::new("/usr/bin/tar")
             .args(["-xf"])
             .arg(&outcome.path)
             .args(["-C"])
             .arg(&extract_dir)
-            .arg("--no-same-owner")
+            .args(["--no-same-owner", "--no-same-permissions"])
             .output()
             .map_err(|source| PhotonError::Io {
                 path: outcome.path.clone(),
@@ -1123,6 +1313,7 @@ pub fn install_engine(
             });
         }
 
+        verify_extracted_symlinks_within(&extract_dir)?;
         let source_root = unwrap_single_top_dir(&extract_dir);
         let version = match kind {
             EngineKind::Wine => {
@@ -1174,10 +1365,19 @@ mod tests {
         assert!(parse_content_range_header("bytes 200-100/500").is_none());
         assert!(parse_content_range_header("items 0-1/2").is_none());
 
-        assert!(validate_chunk_content_range(Some("bytes 100-199/500"), 100, 500).is_ok());
-        assert!(validate_chunk_content_range(Some("bytes 0-99/500"), 100, 500).is_err());
-        assert!(validate_chunk_content_range(Some("bytes 100-199/999"), 100, 500).is_err());
-        assert!(validate_chunk_content_range(None, 0, 500).is_err());
+        assert_eq!(
+            validate_chunk_content_range(Some("bytes 100-199/500"), 100, 199, 500),
+            Ok(199)
+        );
+        // Shorter valid 206 slice returns actual end for clean cursor advance
+        assert_eq!(
+            validate_chunk_content_range(Some("bytes 100-149/500"), 100, 199, 500),
+            Ok(149)
+        );
+        assert!(validate_chunk_content_range(Some("bytes 0-99/500"), 100, 199, 500).is_err());
+        assert!(validate_chunk_content_range(Some("bytes 100-250/500"), 100, 199, 500).is_err());
+        assert!(validate_chunk_content_range(Some("bytes 100-199/999"), 100, 199, 500).is_err());
+        assert!(validate_chunk_content_range(None, 0, 99, 500).is_err());
     }
 
     #[test]
@@ -1236,10 +1436,65 @@ mod tests {
     }
 
     #[test]
-    fn validate_tar_entries_rejects_traversal_and_absolute_paths() {
-        assert!(validate_tar_entries("dxmt/x86_64-unix/winemetal.so\ndxmt/README.md\n").is_ok());
-        assert!(validate_tar_entries("/etc/passwd\n").is_err());
-        assert!(validate_tar_entries("dxmt/../../evil\n").is_err());
+    fn validate_tar_verbose_listing_and_post_extract_symlinks() {
+        // Allowed: regular files, dirs, relative symlink staying inside archive root
+        let ok_bsd = "\
+drwxr-xr-x  0 root wheel 0 Jan  1 00:00 dxmt/
+-rw-r--r--  0 root wheel 123 Jan  1 00:00 dxmt/x86_64-unix/winemetal.so
+lrwxr-xr-x  0 root wheel 0 Jan  1 00:00 dxmt/sub/link.so -> ../x86_64-unix/winemetal.so
+";
+        assert!(validate_tar_verbose_listing(ok_bsd).is_ok());
+
+        // Allowed GNU format
+        let ok_gnu = "\
+-rw-r--r-- root/root 123 2025-01-01 00:00 dxmt/file.dll
+lrwxrwxrwx root/root 0 2025-01-01 00:00 dxmt/a/b -> ../file.dll
+";
+        assert!(validate_tar_verbose_listing(ok_gnu).is_ok());
+
+        // Rejected: absolute path, escaping symlink, absolute symlink, hardlink, device, FIFO
+        assert!(validate_tar_verbose_listing(
+            "-rw-r--r--  0 root wheel 1 Jan  1 00:00 /etc/passwd\n"
+        )
+        .is_err());
+        assert!(validate_tar_verbose_listing(
+            "lrwxr-xr-x  0 root wheel 0 Jan  1 00:00 foo/bar -> ../../etc/passwd\n"
+        )
+        .is_err());
+        assert!(validate_tar_verbose_listing(
+            "lrwxr-xr-x  0 root wheel 0 Jan  1 00:00 foo/bar -> /etc/passwd\n"
+        )
+        .is_err());
+        assert!(validate_tar_verbose_listing(
+            "hrw-r--r--  0 root wheel 0 Jan  1 00:00 a link to b\n"
+        )
+        .is_err());
+        assert!(validate_tar_verbose_listing(
+            "-rw-r--r--  0 root wheel 0 Jan  1 00:00 a link to b\n"
+        )
+        .is_err());
+        assert!(validate_tar_verbose_listing(
+            "crw-r--r--  0 root wheel 0 Jan  1 00:00 dev/null\n"
+        )
+        .is_err());
+        assert!(validate_tar_verbose_listing(
+            "prw-r--r--  0 root wheel 0 Jan  1 00:00 my.fifo\n"
+        )
+        .is_err());
+
+        // Post-extract symlink check catches escaping symlink on disk
+        #[cfg(unix)]
+        {
+            let tmp = TempDir::new().unwrap();
+            let sub = tmp.path().join("a");
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(tmp.path().join("ok.txt"), b"ok").unwrap();
+            std::os::unix::fs::symlink(Path::new("../ok.txt"), sub.join("good_link")).unwrap();
+            assert!(verify_extracted_symlinks_within(tmp.path()).is_ok());
+
+            std::os::unix::fs::symlink(Path::new("../../escape"), sub.join("bad_link")).unwrap();
+            assert!(verify_extracted_symlinks_within(tmp.path()).is_err());
+        }
     }
 
     #[test]

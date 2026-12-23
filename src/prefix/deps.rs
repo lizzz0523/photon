@@ -297,16 +297,8 @@ fn run_dep_with_log(
                 if status.success() {
                     return Ok(());
                 }
-                let tail = fs::read(log_path)
-                    .map(|b| {
-                        let slice = if b.len() > 2048 {
-                            &b[b.len() - 2048..]
-                        } else {
-                            &b[..]
-                        };
-                        String::from_utf8_lossy(slice).trim().to_string()
-                    })
-                    .unwrap_or_default();
+                kill_wineserver(wineserver_bin, envs, env_remove);
+                let tail = crate::prefix::read_tail_lossy(log_path, 2048);
                 let details = if tail.is_empty() {
                     format!("{status} (log: {})", log_path.display())
                 } else {
@@ -586,10 +578,15 @@ mod tests {
         assert_eq!(saved_meta.installed_deps, vec!["dep_a".to_string()]);
 
         let logged = fs::read_to_string(&env_log).unwrap();
+        assert!(logged.contains("WINEARCH= "), "logged: {logged}");
+        assert!(logged.contains("WINEDLLPATH= "), "logged: {logged}");
         assert!(logged.contains(&format!("WINEPREFIX={}", pfx.display())));
-        assert!(logged.contains("WINETRICKS_CACHE="));
-        assert!(logged.contains("WINE="));
-        assert!(logged.contains("WINESERVER="));
+        assert!(logged.contains(&format!(
+            "WINETRICKS_CACHE={}",
+            paths.downloads_dir().join("winetricks-cache").display()
+        )));
+        assert!(logged.contains(&format!("WINE={}", overlay.wine_bin.display())));
+        assert!(logged.contains(&format!("WINESERVER={}", overlay.wineserver_bin.display())));
         assert!(logged.contains("OVERRIDES=mscoree,mshtml,winemenubuilder.exe=d"));
 
         // Second run with auto_snapshot: false skips already-installed dep cleanly

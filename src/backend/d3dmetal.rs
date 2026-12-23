@@ -159,6 +159,12 @@ impl GraphicsBackend for D3dMetalBackend {
         self.ensure_external_available()?;
 
         let ext_dst = overlay_wine_root.join("lib/external");
+        if fs::symlink_metadata(&ext_dst).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(PhotonError::InvalidRecipe(format!(
+                "refusing to write into symlinked directory: {}",
+                ext_dst.display()
+            )));
+        }
         fs::create_dir_all(&ext_dst).map_err(|source| PhotonError::Io {
             path: ext_dst.clone(),
             source,
@@ -184,6 +190,12 @@ impl GraphicsBackend for D3dMetalBackend {
         }
 
         let win64_dst = overlay_wine_root.join("lib/wine/x86_64-windows");
+        if fs::symlink_metadata(&win64_dst).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(PhotonError::InvalidRecipe(format!(
+                "refusing to write into symlinked directory: {}",
+                win64_dst.display()
+            )));
+        }
         fs::create_dir_all(&win64_dst).map_err(|source| PhotonError::Io {
             path: win64_dst.clone(),
             source,
@@ -215,6 +227,12 @@ impl GraphicsBackend for D3dMetalBackend {
         if !system32.is_dir() {
             return Err(PhotonError::InvalidRecipe(format!(
                 "required target directory missing: {}",
+                system32.display()
+            )));
+        }
+        if fs::symlink_metadata(&system32).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(PhotonError::InvalidRecipe(format!(
+                "refusing to write into symlinked directory: {}",
                 system32.display()
             )));
         }

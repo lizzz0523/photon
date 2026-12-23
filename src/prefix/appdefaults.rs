@@ -231,6 +231,15 @@ pub fn sync_app_defaults(
         mutated = true;
     }
 
+    let mut new_managed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for entry in &desired {
+        new_managed
+            .entry(entry.exe.clone())
+            .or_default()
+            .push(entry.dll.clone());
+    }
+    let mut new_managed_global: BTreeSet<String> = desired_global.keys().cloned().collect();
+
     if mutated {
         if let Err(err) = run_wine_with_timeout(
             &overlay.wineserver_bin,
@@ -241,6 +250,31 @@ pub fn sync_app_defaults(
             Duration::from_secs(30),
         ) {
             warn!(error = %err, "wineserver -w failed while flushing AppDefaults registry edits");
+        }
+
+        // Verify stale keys were actually deleted from user.reg; retain any that remain.
+        for (exe, dll) in &stale {
+            let section = format!(r"Software\Wine\AppDefaults\{exe}\DllOverrides");
+            if read_reg_value(prefix_dir, &section, dll)?.is_some() {
+                warn!(
+                    exe = %exe,
+                    dll = %dll,
+                    "stale AppDefaults key still present in user.reg after reg delete; retaining as managed"
+                );
+                let list = new_managed.entry(exe.clone()).or_default();
+                if !list.iter().any(|existing| existing.eq_ignore_ascii_case(dll)) {
+                    list.push(dll.clone());
+                }
+            }
+        }
+        for dll in &stale_global {
+            if read_reg_value(prefix_dir, r"Software\Wine\DllOverrides", dll)?.is_some() {
+                warn!(
+                    dll = %dll,
+                    "stale global DllOverrides key still present in user.reg after reg delete; retaining as managed"
+                );
+                new_managed_global.insert(dll.clone());
+            }
         }
 
         for (dll, reg_mode) in &desired_global {
@@ -270,14 +304,9 @@ pub fn sync_app_defaults(
         }
     }
 
-    let mut new_managed: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for entry in desired {
-        new_managed.entry(entry.exe).or_default().push(entry.dll);
-    }
-    let managed_global_dll_overrides: Vec<String> = desired_global.into_keys().collect();
     Ok(AppDefaultsSyncResult {
         managed_app_defaults: new_managed,
-        managed_global_dll_overrides,
+        managed_global_dll_overrides: new_managed_global.into_iter().collect(),
     })
 }
 
@@ -381,16 +410,22 @@ mod tests {
         let fake_wine = tmp.path().join("fake_wine.sh");
         let fake_srv = tmp.path().join("fake_srv.sh");
 
-        // Mock wine script that logs every `reg` invocation and writes each added key individually.
+        // Mock wine script that logs every `reg` invocation, parses exe name from $3,
+        // adds keys into matching section, and actually removes lines on `reg delete`.
         fs::write(
             &fake_wine,
             format!(
                 "#!/bin/sh\necho \"$*\" >> '{}'\n\
+                 reg_file=\"$WINEPREFIX/user.reg\"\n\
+                 touch \"$reg_file\"\n\
+                 sec=$(printf '%s' \"$3\" | sed 's/^HKCU\\\\//; s/\\\\/\\\\\\\\/g')\n\
                  if [ \"$2\" = \"add\" ]; then\n\
-                   case \"$3\" in\n\
-                     *AppDefaults*) printf '[Software\\\\\\\\Wine\\\\\\\\AppDefaults\\\\\\\\Launcher.exe\\\\\\\\DllOverrides]\\n\"%s\"=\"%s\"\\n' \"$5\" \"$9\" >> \"$WINEPREFIX/user.reg\" ;;\n\
-                     *) printf '[Software\\\\\\\\Wine\\\\\\\\DllOverrides]\\n\"%s\"=\"%s\"\\n' \"$5\" \"$9\" >> \"$WINEPREFIX/user.reg\" ;;\n\
-                   esac\n\
+                   printf '[%s]\\n\"%s\"=\"%s\"\\n' \"$sec\" \"$5\" \"$9\" >> \"$reg_file\"\n\
+                 elif [ \"$2\" = \"delete\" ]; then\n\
+                   if [ \"${{PHOTON_MOCK_KEEP_STALE:-0}}\" != \"1\" ]; then\n\
+                     grep -v \"\\\"$5\\\"=\" \"$reg_file\" > \"$reg_file.tmp\" || true\n\
+                     mv \"$reg_file.tmp\" \"$reg_file\"\n\
+                   fi\n\
                  fi\n",
                 cmd_log.display()
             ),
@@ -411,10 +446,17 @@ mod tests {
         };
 
         let mut desired = BTreeMap::new();
-        desired.insert("Launcher.exe".to_string(), "d3d11=b".to_string());
+        desired.insert("Launcher.exe".to_string(), "d3d11=b;winmm=d".to_string());
         let mut prev = BTreeMap::new();
         prev.insert("Old.exe".to_string(), vec!["dxgi".to_string()]);
         let prev_global = vec!["dxgi".to_string()];
+
+        // Seed stale entries in user.reg so we actually test deletion
+        fs::write(
+            pfx.join("user.reg"),
+            "[Software\\\\Wine\\\\AppDefaults\\\\Old.exe\\\\DllOverrides]\n\"dxgi\"=\"builtin\"\n[Software\\\\Wine\\\\DllOverrides]\n\"dxgi\"=\"native,builtin\"\n",
+        )
+        .unwrap();
 
         let result = sync_app_defaults(
             &overlay,
@@ -430,8 +472,11 @@ mod tests {
         assert_eq!(result.managed_global_dll_overrides, vec!["d3d11".to_string()]);
         assert_eq!(
             result.managed_app_defaults.get("Launcher.exe"),
-            Some(&vec!["d3d11".to_string()])
+            Some(&vec!["d3d11".to_string(), "winmm".to_string()])
         );
+        assert!(user_reg_has_appdefault(&pfx, "Launcher.exe", "winmm", "").unwrap());
+        assert!(!user_reg_has_appdefault(&pfx, "Old.exe", "dxgi", "builtin").unwrap());
+        assert!(!user_reg_has_global_dll_override(&pfx, "dxgi", "native,builtin").unwrap());
         let log_txt = fs::read_to_string(&cmd_log).unwrap();
         assert!(log_txt.contains("reg delete HKCU\\Software\\Wine\\AppDefaults\\Old.exe\\DllOverrides /v dxgi /f"));
         assert!(log_txt.contains("reg delete HKCU\\Software\\Wine\\DllOverrides /v dxgi /f"));
@@ -452,5 +497,28 @@ mod tests {
         .expect("idempotent sync");
         assert_eq!(second, result);
         assert_eq!(fs::read_to_string(&cmd_log).unwrap().len(), len_before);
+
+        // If a stale key fails to delete from user.reg, it must be retained as managed
+        let fail_del_wine = tmp.path().join("fail_del_wine.sh");
+        fs::write(&fail_del_wine, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(&fail_del_wine).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fail_del_wine, perms).unwrap();
+        let fail_overlay = OverlayRuntime {
+            wine_bin: fail_del_wine,
+            ..overlay.clone()
+        };
+        let retained = sync_app_defaults(
+            &fail_overlay,
+            &pfx,
+            &paths,
+            &BTreeMap::new(),
+            &result.managed_app_defaults,
+            &[("d3d11", "n,b")],
+            &result.managed_global_dll_overrides,
+        )
+        .expect("sync with stuck stale key");
+        assert!(retained.managed_app_defaults.contains_key("Launcher.exe"));
+        assert!(retained.managed_global_dll_overrides.contains(&"d3d11".to_string()));
     }
 }

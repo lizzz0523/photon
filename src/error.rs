@@ -6,10 +6,10 @@ pub type Result<T> = std::result::Result<T, PhotonError>;
 
 #[derive(Debug, Error)]
 pub enum PhotonError {
-    #[error("invalid game id '{0}': must be 1..=64 chars of [a-z0-9._-], not start with '.', and not contain '..'")]
+    #[error("invalid game id '{0}': must be 1..=64 chars of [a-z0-9._-], not start with '.' or '-', and not contain '..'")]
     InvalidGameId(String),
 
-    #[error("invalid engine id '{0}': must be 1..=64 chars of [a-z0-9._-], not start with '.', and not contain '..'")]
+    #[error("invalid engine id '{0}': must be 1..=64 chars of [a-z0-9._-], not start with '.' or '-', and not contain '..'")]
     InvalidEngineId(String),
 
     #[error("{kind} engine not found: {id}")]

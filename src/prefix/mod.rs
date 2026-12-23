@@ -4,7 +4,8 @@ pub mod registry;
 pub mod snapshot;
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -17,7 +18,7 @@ use crate::backend::resolve_backend;
 use crate::engine::overlay::{OverlayRuntime, ensure_runtime_overlay};
 use crate::engine::{
     cow_clone_dir, load_wine_engine, make_writable_no_follow, read_toml_file, remove_dir_force,
-    unique_staging_path, write_toml_file,
+    set_readonly_no_follow, unique_staging_path, validate_engine_id, write_toml_file,
 };
 use crate::error::{PhotonError, Result};
 use crate::paths::PhotonPaths;
@@ -59,9 +60,17 @@ pub fn isolated_wine_env(
     prefix_dir: &Path,
     dll_overrides: &str,
 ) -> Vec<(String, String)> {
-    vec![
+    isolated_wine_env_for_arch(paths, prefix_dir, dll_overrides, PrefixArch::Win64)
+}
+
+pub fn isolated_wine_env_for_arch(
+    paths: &PhotonPaths,
+    prefix_dir: &Path,
+    dll_overrides: &str,
+    arch: PrefixArch,
+) -> Vec<(String, String)> {
+    let mut env = vec![
         ("WINEPREFIX".to_string(), prefix_dir.display().to_string()),
-        ("WINEARCH".to_string(), "win64".to_string()),
         ("WINEDLLOVERRIDES".to_string(), dll_overrides.to_string()),
         ("WINEDEBUG".to_string(), "err+all".to_string()),
         ("TMPDIR".to_string(), paths.tmp_dir().display().to_string()),
@@ -77,34 +86,84 @@ pub fn isolated_wine_env(
             "XDG_CACHE_HOME".to_string(),
             paths.cache_dir.display().to_string(),
         ),
-    ]
+    ];
+    if arch == PrefixArch::Win64 {
+        env.push(("WINEARCH".to_string(), "win64".to_string()));
+    }
+    env
 }
 
 pub fn isolated_wine_env_remove() -> Vec<String> {
-    vec![
+    isolated_wine_env_remove_for_arch(PrefixArch::Win64)
+}
+
+pub fn isolated_wine_env_remove_for_arch(arch: PrefixArch) -> Vec<String> {
+    let mut remove = vec![
         "WINEMSYNC".to_string(),
         "WINEESYNC".to_string(),
         "WINELOADER".to_string(),
         "WINESERVER".to_string(),
         "WINE".to_string(),
-    ]
+    ];
+    if arch == PrefixArch::Wow64 {
+        remove.push("WINEARCH".to_string());
+    }
+    remove
 }
 
-fn read_tail_lossy(path: &Path, max_bytes: usize) -> String {
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
+pub(crate) fn read_tail_lossy(path: &Path, max_bytes: usize) -> String {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
         Err(_) => return String::new(),
     };
-    let slice = if bytes.len() > max_bytes {
-        &bytes[bytes.len() - max_bytes..]
-    } else {
-        &bytes[..]
+    let len = match file.metadata() {
+        Ok(m) => m.len(),
+        Err(_) => return String::new(),
     };
-    String::from_utf8_lossy(slice).trim().to_string()
+    let start = len.saturating_sub(max_bytes as u64);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    if file.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf).trim().to_string()
 }
 
-/// Pure-std bounded-timeout Wine runner. Captures stderr to a temp file for failure diagnostics,
-/// polls `try_wait()` until completion or timeout, and kills child + `wineserver -k` on timeout.
+fn create_private_temp_file(dir: &Path, label: &str) -> Result<(PathBuf, File)> {
+    for _ in 0..16 {
+        let candidate = unique_staging_path(dir, label);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => {
+                return Err(PhotonError::Io {
+                    path: candidate,
+                    source,
+                });
+            }
+        }
+    }
+    Err(PhotonError::Io {
+        path: dir.to_path_buf(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique private temp file",
+        ),
+    })
+}
+
+/// Pure-std bounded-timeout Wine runner. Captures stderr to a private temp file for failure
+/// diagnostics, polls `try_wait()` until completion or timeout, and kills child + `wineserver -k`
+/// on timeout.
 pub fn run_wine_with_timeout(
     bin: &Path,
     args: &[&str],
@@ -113,11 +172,7 @@ pub fn run_wine_with_timeout(
     env_remove: &[String],
     timeout: Duration,
 ) -> Result<()> {
-    let stderr_path = unique_staging_path(&std::env::temp_dir(), "wine-stderr");
-    let stderr_file = File::create(&stderr_path).map_err(|source| PhotonError::Io {
-        path: stderr_path.clone(),
-        source,
-    })?;
+    let (stderr_path, stderr_file) = create_private_temp_file(&std::env::temp_dir(), "wine-stderr")?;
     let stderr_stdio = Stdio::from(stderr_file);
 
     let mut cmd = Command::new(bin);
@@ -354,6 +409,7 @@ pub fn ensure_base_prefix(
                 source,
             }
         })?;
+        set_readonly_no_follow(&staging_dir)?;
         Ok(())
     })();
 
@@ -512,7 +568,10 @@ pub fn init_recipe_prefix_with_deps(
             managed_global_dll_overrides: Vec::new(),
             installed_deps: Vec::new(),
         };
-        write_toml_file(&manifest_path, &new_meta)?;
+        if let Err(err) = write_toml_file(&manifest_path, &new_meta) {
+            let _ = remove_dir_force(&pfx_dir);
+            return Err(err);
+        }
         new_meta
     };
 
@@ -561,7 +620,7 @@ pub fn init_recipe_prefix_with_deps(
 pub fn remove_prefix(paths: &PhotonPaths, game_id: &str) -> Result<()> {
     validate_game_id(game_id)?;
     let game_dir = paths.game_prefix_dir(game_id);
-    if !game_dir.exists() {
+    if fs::symlink_metadata(&game_dir).is_err() {
         return Err(PhotonError::PrefixNotFound(game_id.to_string()));
     }
     remove_dir_force(&game_dir)
@@ -576,6 +635,7 @@ pub fn reset_prefix(paths: &PhotonPaths, game_id: &str) -> Result<PathBuf> {
     }
 
     let meta: PrefixMetadata = read_toml_file(&manifest_path)?;
+    validate_engine_id(&meta.wine_id)?;
     let base_prefix = paths.base_prefixes_dir().join(&meta.wine_id);
     if !base_prefix_is_ready(&base_prefix, meta.headless_safe) {
         return Err(PhotonError::EngineNotFound {

@@ -132,5 +132,25 @@ mod tests {
         let vars = dxmt.env_vars(&paths, true);
         assert!(vars.iter().any(|(k, _)| k == "DXMT_METAL_SHADER_CACHE_PATH"));
         assert!(vars.iter().any(|(k, v)| k == "MTL_HUD_ENABLED" && v == "1"));
+
+        let d3d_dir = paths.engines_d3dmetal_dir().join("gptk2");
+        fs::create_dir_all(&d3d_dir).unwrap();
+        let d3d_meta = crate::engine::D3dMetalEngine {
+            id: "gptk2".to_string(),
+            kind: EngineKind::D3dmetal,
+            version: "gptk2".to_string(),
+            source_path: tmp.path().to_path_buf(),
+            external_dir: tmp.path().join("external"),
+            wine_x64_dir: tmp.path().join("wine/x86_64-windows"),
+            dll_files: vec!["d3d12.dll".to_string(), "d3d11.dll".to_string()],
+        };
+        write_toml_file(&d3d_dir.join(crate::engine::ENGINE_MANIFEST), &d3d_meta).unwrap();
+        let d3d = resolve_backend(
+            &paths,
+            &sample_recipe(GraphicsBackendKind::D3dmetal, Some("gptk2")),
+        )
+        .expect("resolve d3dmetal");
+        assert_eq!(d3d.id(), "d3dmetal");
+        assert_eq!(d3d.cache_key(), "d3dmetal-gptk2");
     }
 }

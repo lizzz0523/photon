@@ -82,21 +82,47 @@ fn check_winetricks(paths: &PhotonPaths) -> CheckItem {
         "cabextract not on PATH (optional for some verbs)"
     };
     let wt = paths.winetricks_bin();
-    if wt.is_file() {
-        CheckItem {
+    match fs::symlink_metadata(&wt) {
+        Ok(meta) if meta.file_type().is_symlink() => CheckItem {
             name: "winetricks",
-            status: CheckStatus::Pass,
-            detail: format!("cached at {} ({cabextract})", wt.display()),
+            status: CheckStatus::Warn,
+            detail: format!("refusing symlinked winetricks at {} ({cabextract})", wt.display()),
+        },
+        Ok(meta) if meta.is_file() => {
+            let hash_ok = crate::engine::download::compute_file_sha256(&wt)
+                .map(|h| h.eq_ignore_ascii_case(crate::prefix::deps::WINETRICKS_SHA256))
+                .unwrap_or(false);
+            if hash_ok {
+                CheckItem {
+                    name: "winetricks",
+                    status: CheckStatus::Pass,
+                    detail: format!(
+                        "cached & verified ({}) at {} ({cabextract})",
+                        crate::prefix::deps::WINETRICKS_VERSION,
+                        wt.display()
+                    ),
+                }
+            } else {
+                CheckItem {
+                    name: "winetricks",
+                    status: CheckStatus::Warn,
+                    detail: format!(
+                        "cached winetricks at {} differs from pinned SHA256 ({}); will re-download ({cabextract})",
+                        wt.display(),
+                        crate::prefix::deps::WINETRICKS_VERSION
+                    ),
+                }
+            }
         }
-    } else {
-        CheckItem {
+        _ => CheckItem {
             name: "winetricks",
             status: CheckStatus::Warn,
             detail: format!(
-                "not cached yet; will download on demand to {} ({cabextract})",
+                "not cached yet; will download pinned {} on demand to {} ({cabextract})",
+                crate::prefix::deps::WINETRICKS_VERSION,
                 wt.display()
             ),
-        }
+        },
     }
 }
 

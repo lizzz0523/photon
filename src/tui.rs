@@ -1,6 +1,6 @@
 use std::io::{self, Stdout};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -324,9 +324,6 @@ impl AppState {
                 return TuiAction::None;
             }
             KeyCode::Char('R') => {
-                if self.tab == Tab::Snapshots {
-                    return self.prompt_restore_snapshot();
-                }
                 return TuiAction::Refresh;
             }
             _ => {}
@@ -418,7 +415,7 @@ impl AppState {
                         TuiAction::None
                     }
                 }
-                KeyCode::Enter => self.prompt_restore_snapshot(),
+                KeyCode::Enter | KeyCode::Char('r') => self.prompt_restore_snapshot(),
                 KeyCode::Char('x') => self.prompt_delete_snapshot(),
                 _ => TuiAction::None,
             },
@@ -525,11 +522,11 @@ pub fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
             " Recipes: [j/k] Select  [h] HUD  [i] Init  [r/Enter] Run  [s] Snapshot  [d] Snapshots",
         ));
         footer_lines.push(Line::from(
-            " Snapshots: [j/k] Select  [c] Create  [Enter/R] Restore (y)  [x] Delete (y)",
+            " Snapshots: [j/k] Select  [c] Create  [Enter/r] Restore (y)  [x] Delete (y)  [R] Refresh",
         ));
     } else if state.tab == Tab::Snapshots {
         footer_lines.push(Line::from(
-            " [j/k] Move  [c] Create  [Enter/R] Restore (y)  [x] Delete (y)  [?] Help  [q] Quit",
+            " [j/k] Move  [c] Create  [Enter/r] Restore (y)  [x] Delete (y)  [R] Refresh  [?] Help  [q] Quit",
         ));
     } else {
         footer_lines.push(Line::from(format!(
@@ -758,12 +755,21 @@ impl TerminalGuard {
     {
         if self.active {
             let _ = disable_raw_mode();
-            let _ = execute!(io::stdout(), LeaveAlternateScreen);
+            let _ = execute!(io::stdout(), crossterm::cursor::Show, LeaveAlternateScreen);
             self.active = false;
         }
         let outcome = f();
-        let _ = enable_raw_mode();
-        let _ = execute!(io::stdout(), EnterAlternateScreen);
+        enable_raw_mode().map_err(|source| PhotonError::Io {
+            path: PathBuf::from("terminal"),
+            source,
+        })?;
+        if let Err(source) = execute!(io::stdout(), EnterAlternateScreen, crossterm::cursor::Hide) {
+            let _ = disable_raw_mode();
+            return Err(PhotonError::Io {
+                path: PathBuf::from("terminal"),
+                source,
+            });
+        }
         self.active = true;
         Ok(outcome)
     }
@@ -814,7 +820,14 @@ pub fn run_tui(paths: &PhotonPaths) -> Result<()> {
             })?
         {
             let action = state.handle_key(key);
-            execute_tui_action(paths, &mut guard, &mut terminal, &mut state, action)?;
+            execute_tui_action(
+                paths,
+                &mut guard,
+                &mut terminal,
+                &mut state,
+                &signal_flag,
+                action,
+            )?;
         }
     }
 
@@ -826,6 +839,7 @@ fn execute_tui_action(
     guard: &mut TerminalGuard,
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     state: &mut AppState,
+    signal_flag: &AtomicBool,
     action: TuiAction,
 ) -> Result<()> {
     match action {
@@ -868,8 +882,24 @@ fn execute_tui_action(
                     },
                 )
             })?;
+            // Reset signal flag after child exits so interrupting a game returns to the TUI.
+            signal_flag.store(false, Ordering::SeqCst);
             let _ = terminal.clear();
             match run_res {
+                Ok(res) if res.interrupted => {
+                    state.status = format!(
+                        "Interrupted (exit {}, log={})",
+                        res.exit_code,
+                        res.log_file.display()
+                    );
+                }
+                Ok(res) if res.timed_out => {
+                    state.status = format!(
+                        "Timed out (exit {}, log={})",
+                        res.exit_code,
+                        res.log_file.display()
+                    );
+                }
                 Ok(res) => {
                     state.status = format!(
                         "Finished (exit={}, log={})",
@@ -1071,6 +1101,26 @@ mod tests {
             }
         );
 
+        // Pressing 'r' (lowercase) prompts restore; pressing 'R' (Shift+R) refreshes globally.
+        assert_eq!(state.handle_key(key(KeyCode::Char('R'))), TuiAction::Refresh);
+        assert!(state.pending_confirm.is_none());
+        assert_eq!(state.handle_key(key(KeyCode::Char('r'))), TuiAction::None);
+        assert!(state.pending_confirm.is_some());
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('y'))),
+            TuiAction::RestoreSnapshot {
+                game_id: "unigine-heaven".to_string(),
+                snapshot_id: "clean-baseline".to_string(),
+            }
+        );
+
+        // Help overlay toggles cleanly with '?'
+        assert!(!state.show_help);
+        state.handle_key(key(KeyCode::Char('?')));
+        assert!(state.show_help);
+        state.handle_key(key(KeyCode::Char('?')));
+        assert!(!state.show_help);
+
         // Pressing Enter then 'y' emits RestoreSnapshot.
         assert_eq!(state.handle_key(key(KeyCode::Enter)), TuiAction::None);
         assert_eq!(
@@ -1149,5 +1199,17 @@ mod tests {
         terminal.draw(|f| draw_ui(f, &state)).unwrap();
         let doctor_txt = buffer_text(&terminal);
         assert!(doctor_txt.contains("[PASS] rosetta2: available"));
+    }
+
+    #[test]
+    fn app_state_load_reads_real_temp_photon_home() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths =
+            PhotonPaths::resolve_from_env(Some(tmp.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+        let state = AppState::load(&paths);
+        assert!(state.path_label.contains("PHOTON_HOME="));
+        assert!(state.recipes.is_empty());
+        assert!(!state.doctor.checks.is_empty());
     }
 }

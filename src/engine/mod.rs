@@ -219,11 +219,12 @@ pub fn cow_clone_dir(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Remove `com.apple.quarantine` recursively on macOS, ignoring harmless missing-xattr errors.
+/// Remove `com.apple.quarantine` recursively on macOS without following symlinks (`-drs`),
+/// ignoring harmless missing-xattr errors.
 #[cfg(target_os = "macos")]
 pub fn strip_quarantine(path: &Path) {
     let _ = Command::new("/usr/bin/xattr")
-        .args(["-dr", "com.apple.quarantine"])
+        .args(["-drs", "com.apple.quarantine"])
         .arg(path)
         .output();
 }
@@ -760,6 +761,40 @@ pub(crate) fn register_dxmt_with_sha256(
     result
 }
 
+pub fn validate_rel_path(rel: &str, field: &str) -> Result<()> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(());
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+    {
+        return Err(PhotonError::InvalidRecipe(format!(
+            "unsafe relative path in {field}: '{trimmed}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_plain_dll_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\'])
+        && !name.contains("..")
+        && !name.chars().any(|c| c == '\0' || c.is_control());
+    if ok {
+        Ok(())
+    } else {
+        Err(PhotonError::InvalidRecipe(format!(
+            "unsafe DLL filename in D3DMetal manifest: '{name}'"
+        )))
+    }
+}
+
 pub fn load_wine_engine(paths: &PhotonPaths, id: &str) -> Result<WineEngine> {
     validate_engine_id(id)?;
     let manifest = paths.engines_wine_dir().join(id).join(ENGINE_MANIFEST);
@@ -769,7 +804,11 @@ pub fn load_wine_engine(paths: &PhotonPaths, id: &str) -> Result<WineEngine> {
             id: id.to_string(),
         });
     }
-    read_toml_file(&manifest)
+    let engine: WineEngine = read_toml_file(&manifest)?;
+    validate_rel_path(&engine.root, "engine.root")?;
+    validate_rel_path(&engine.wine_bin, "engine.wine_bin")?;
+    validate_rel_path(&engine.wineserver_bin, "engine.wineserver_bin")?;
+    Ok(engine)
 }
 
 pub fn load_dxmt_engine(paths: &PhotonPaths, id: &str) -> Result<DxmtEngine> {
@@ -781,7 +820,9 @@ pub fn load_dxmt_engine(paths: &PhotonPaths, id: &str) -> Result<DxmtEngine> {
             id: id.to_string(),
         });
     }
-    read_toml_file(&manifest)
+    let engine: DxmtEngine = read_toml_file(&manifest)?;
+    validate_rel_path(&engine.root, "engine.root")?;
+    Ok(engine)
 }
 
 pub fn list_wine_engines(paths: &PhotonPaths) -> Result<Vec<WineEngine>> {
@@ -919,7 +960,11 @@ pub fn load_d3dmetal_engine(paths: &PhotonPaths, id: &str) -> Result<D3dMetalEng
             id: id.to_string(),
         });
     }
-    read_toml_file(&manifest)
+    let engine: D3dMetalEngine = read_toml_file(&manifest)?;
+    for dll in &engine.dll_files {
+        validate_plain_dll_name(dll)?;
+    }
+    Ok(engine)
 }
 
 pub fn list_d3dmetal_engines(paths: &PhotonPaths) -> Result<Vec<D3dMetalEngine>> {
@@ -1130,7 +1175,12 @@ fn list_engines_in<T: for<'de> Deserialize<'de>>(dir: &Path) -> Result<Vec<T>> {
 
     let mut items = Vec::with_capacity(manifests.len());
     for manifest in manifests {
-        items.push(read_toml_file(&manifest)?);
+        match read_toml_file(&manifest) {
+            Ok(item) => items.push(item),
+            Err(err) => {
+                warn!(path = %manifest.display(), error = %err, "skipping corrupt engine manifest");
+            }
+        }
     }
     Ok(items)
 }
@@ -1138,9 +1188,26 @@ fn list_engines_in<T: for<'de> Deserialize<'de>>(dir: &Path) -> Result<Vec<T>> {
 pub fn write_toml_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let encoded = toml::to_string_pretty(value)
         .map_err(|e| PhotonError::InvalidRecipe(format!("toml serialize failed: {e}")))?;
-    fs::write(path, encoded).map_err(|source| PhotonError::Io {
-        path: path.to_path_buf(),
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|source| PhotonError::Io {
+        path: parent.to_path_buf(),
         source,
+    })?;
+    let label = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("manifest");
+    let staging = unique_staging_path(parent, label);
+    fs::write(&staging, encoded).map_err(|source| PhotonError::Io {
+        path: staging.clone(),
+        source,
+    })?;
+    fs::rename(&staging, path).map_err(|source| {
+        let _ = fs::remove_file(&staging);
+        PhotonError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
     })
 }
 
@@ -1380,5 +1447,17 @@ mod tests {
         let incomplete = TempDir::new().unwrap();
         let err = import_d3dmetal(&paths, "bad-gptk", incomplete.path()).unwrap_err();
         assert!(matches!(err, PhotonError::InvalidRecipe(_)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn probes_real_macho_binary_with_nm() {
+        let probe = probe_binary(Path::new("/usr/bin/true"));
+        assert!(
+            matches!(probe, BinaryProbe::MachOSymbols(_)),
+            "expected Mach-O nm probe on /usr/bin/true"
+        );
+        assert!(probe_has_symbol(&probe, "_mh_execute_header") || probe_has_symbol(&probe, "main"));
+        assert!(!probe_has_symbol(&probe, "photon_definitely_nonexistent_sym_xyz"));
     }
 }

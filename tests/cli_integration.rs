@@ -76,18 +76,30 @@ enum ServerMode {
     RangeOk,
     RangeWithSingleDropOnChunk0,
     NoRange200Only,
+    NoRangePrematureEof,
     Redirect302ToFile,
 }
 
-fn spawn_http_server(
-    body: Vec<u8>,
-    mode: ServerMode,
-) -> (
-    String,
-    Arc<AtomicUsize>,
-    Arc<AtomicBool>,
-    thread::JoinHandle<()>,
-) {
+struct LoopbackServer {
+    base_url: String,
+    req_count: Arc<AtomicUsize>,
+    dropped_once: Arc<AtomicBool>,
+    dropped_resume_at: Arc<AtomicUsize>,
+    resumed_nonzero_range: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for LoopbackServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn_http_server(body: Vec<u8>, mode: ServerMode) -> LoopbackServer {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     listener.set_nonblocking(true).expect("set nonblocking");
     let addr = listener.local_addr().expect("local_addr");
@@ -96,10 +108,14 @@ fn spawn_http_server(
     let req_count = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let dropped_once = Arc::new(AtomicBool::new(false));
+    let dropped_resume_at = Arc::new(AtomicUsize::new(0));
+    let resumed_nonzero_range = Arc::new(AtomicBool::new(false));
 
     let req_c = Arc::clone(&req_count);
     let stop_c = Arc::clone(&stop);
     let drop_c = Arc::clone(&dropped_once);
+    let drop_at_c = Arc::clone(&dropped_resume_at);
+    let resumed_c = Arc::clone(&resumed_nonzero_range);
 
     let handle = thread::spawn(move || {
         while !stop_c.load(Ordering::Relaxed) {
@@ -112,6 +128,8 @@ fn spawn_http_server(
                 Err(_) => break,
             };
             let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
             let mut reader = BufReader::new(match stream.try_clone() {
                 Ok(c) => c,
                 Err(_) => continue,
@@ -151,7 +169,7 @@ fn spawn_http_server(
 
             let total = body.len();
             if method == "HEAD" {
-                let accept = if matches!(mode, ServerMode::NoRange200Only) {
+                let accept = if matches!(mode, ServerMode::NoRange200Only | ServerMode::NoRangePrematureEof) {
                     "none"
                 } else {
                     "bytes"
@@ -164,9 +182,13 @@ fn spawn_http_server(
                 continue;
             }
 
-            if !matches!(mode, ServerMode::NoRange200Only)
+            if !matches!(mode, ServerMode::NoRange200Only | ServerMode::NoRangePrematureEof)
                 && let Some((start, end)) = parse_range_header(&headers, total)
             {
+                let expected_resume = drop_at_c.load(Ordering::SeqCst);
+                if expected_resume > 0 && start == expected_resume {
+                    resumed_c.store(true, Ordering::SeqCst);
+                }
                 let slice = &body[start..=end];
                 let resp_hdr = format!(
                     "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
@@ -180,6 +202,7 @@ fn spawn_http_server(
                     && !drop_c.swap(true, Ordering::SeqCst)
                 {
                     let half = slice.len() / 2;
+                    drop_at_c.store(half, Ordering::SeqCst);
                     let _ = writer.write_all(&slice[..half]);
                     let _ = writer.flush();
                     let _ = writer.shutdown(Shutdown::Both);
@@ -195,12 +218,27 @@ fn spawn_http_server(
                 "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
             );
             let _ = writer.write_all(resp_hdr.as_bytes());
+            if matches!(mode, ServerMode::NoRangePrematureEof) {
+                let half = body.len() / 2;
+                let _ = writer.write_all(&body[..half]);
+                let _ = writer.flush();
+                let _ = writer.shutdown(Shutdown::Both);
+                continue;
+            }
             let _ = writer.write_all(&body);
             let _ = writer.flush();
         }
     });
 
-    (base_url, req_count, stop, handle)
+    LoopbackServer {
+        base_url,
+        req_count,
+        dropped_once,
+        dropped_resume_at,
+        resumed_nonzero_range,
+        stop,
+        handle: Some(handle),
+    }
 }
 
 #[test]
@@ -353,9 +391,13 @@ backend = "builtin"
         .unwrap();
     assert!(dry.status.success());
     let dry_txt = String::from_utf8_lossy(&dry.stdout);
-    assert!(dry_txt.contains("-no-cef-sandbox"));
-    assert!(dry_txt.contains("-cef-disable-gpu"));
-    assert!(!dry_txt.contains("-default"));
+    let args_line = dry_txt
+        .lines()
+        .find(|l| l.starts_with("args:"))
+        .expect("missing args: line in dry-run output");
+    assert!(args_line.contains("-no-cef-sandbox"), "args_line: {args_line}");
+    assert!(args_line.contains("-cef-disable-gpu"), "args_line: {args_line}");
+    assert!(!args_line.contains("-default"), "args_line: {args_line}");
 
     // 7. Create mock prefix referencing mock-wine, test snapshots, test engine rm protection
     let game_dir = home.join("data/prefixes/demo");
@@ -473,10 +515,9 @@ fn loopback_chunked_download_resume_and_cache_reuse() {
     assert!(body.len() > 40 * 1024, "archive should span 3+ 16 KiB chunks");
 
     // 1. Multi-chunk parallel download with mid-stream disconnect & byte-level resume
-    let (base_url, reqs, stop, handle) =
-        spawn_http_server(body.clone(), ServerMode::RangeWithSingleDropOnChunk0);
+    let srv = spawn_http_server(body.clone(), ServerMode::RangeWithSingleDropOnChunk0);
     let dest = tmp.path().join("downloaded.tar.gz");
-    let mut cfg = DownloadConfig::new(format!("{base_url}/file.tar.gz"), dest.clone());
+    let mut cfg = DownloadConfig::new(format!("{}/file.tar.gz", srv.base_url), dest.clone());
     cfg.expected_sha256 = Some(sha256.clone());
     cfg.expected_size = Some(body.len() as u64);
     cfg.chunk_size = 16 * 1024;
@@ -488,17 +529,57 @@ fn loopback_chunked_download_resume_and_cache_reuse() {
     assert!(!outcome.reused_cache);
     assert_eq!(outcome.sha256, sha256);
     assert_eq!(fs::read(&dest).unwrap(), body);
-    assert!(reqs.load(Ordering::Relaxed) >= 4, "expected retry request on dropped chunk");
+    assert!(
+        srv.dropped_once.load(Ordering::SeqCst),
+        "server must have injected a mid-stream drop on chunk 0"
+    );
+    let drop_at = srv.dropped_resume_at.load(Ordering::SeqCst);
+    assert!(drop_at > 0, "dropped_resume_at must be > 0");
+    assert!(
+        srv.resumed_nonzero_range.load(Ordering::SeqCst),
+        "client must have resumed chunk 0 at exact byte offset {drop_at}"
+    );
+    assert!(
+        srv.req_count.load(Ordering::Relaxed) >= 6,
+        "expected HEAD + 4+ chunk requests + resume retry, got {}",
+        srv.req_count.load(Ordering::Relaxed)
+    );
 
     // 2. Cached archive reuse must make ZERO HTTP requests
-    let before = reqs.load(Ordering::Relaxed);
+    let before = srv.req_count.load(Ordering::Relaxed);
     let reused = download_file(&cfg).expect("cache hit");
     assert!(reused.reused_cache);
     assert_eq!(reused.sha256, sha256);
-    assert_eq!(reqs.load(Ordering::Relaxed), before, "cache hit must send 0 HTTP requests");
+    assert_eq!(
+        srv.req_count.load(Ordering::Relaxed),
+        before,
+        "cache hit must send 0 HTTP requests"
+    );
+}
 
-    stop.store(true, Ordering::Relaxed);
-    let _ = handle.join();
+#[test]
+fn loopback_single_stream_premature_eof_without_sha256_fails() {
+    let tmp = TempDir::new().unwrap();
+    let body = vec![0x42u8; 8192];
+    let srv = spawn_http_server(body, ServerMode::NoRangePrematureEof);
+    let dest = tmp.path().join("truncated.bin");
+    let mut cfg = DownloadConfig::new(format!("{}/truncated.bin", srv.base_url), dest.clone());
+    cfg.expected_sha256 = None;
+    cfg.expected_size = None;
+    cfg.workers = 1;
+    cfg.max_retries = 2;
+    cfg.use_proxy = false;
+
+    let err = download_file(&cfg).expect_err("premature EOF must never return truncated Ok");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("eof")
+            || err.to_string().to_ascii_lowercase().contains("truncat")
+            || err.to_string().to_ascii_lowercase().contains("incomplete")
+            || err.to_string().to_ascii_lowercase().contains("size")
+            || err.to_string().to_ascii_lowercase().contains("retry"),
+        "unexpected error: {err}"
+    );
+    assert!(!dest.exists(), "truncated file must not be moved into dest");
 }
 
 #[test]
@@ -509,8 +590,7 @@ fn loopback_cli_install_redirect_checksum_mismatch_and_non_range_fallback() {
     let body = fs::read(&archive).unwrap();
 
     // 1. 302 redirect -> install succeeds (even with dead HTTP_PROXY because --no-proxy is set)
-    let (redir_url, _, stop1, h1) =
-        spawn_http_server(body.clone(), ServerMode::Redirect302ToFile);
+    let redir_srv = spawn_http_server(body.clone(), ServerMode::Redirect302ToFile);
     let install_ok = photon_cmd(&home)
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env("http_proxy", "http://127.0.0.1:1")
@@ -520,15 +600,14 @@ fn loopback_cli_install_redirect_checksum_mismatch_and_non_range_fallback() {
             "dxmt",
             "mock-redir",
             "--url",
-            &format!("{redir_url}/redirect.tar.gz"),
+            &format!("{}/redirect.tar.gz", redir_srv.base_url),
             "--sha256",
             &sha256,
             "--no-proxy",
         ])
         .output()
         .unwrap();
-    stop1.store(true, Ordering::Relaxed);
-    let _ = h1.join();
+    drop(redir_srv);
     assert!(
         install_ok.status.success(),
         "stderr: {}",
@@ -543,7 +622,7 @@ fn loopback_cli_install_redirect_checksum_mismatch_and_non_range_fallback() {
     assert!(String::from_utf8_lossy(&inspect.stdout).contains(&sha256));
 
     // 2. SHA256 mismatch -> fails cleanly, no engine registered, no corrupted archive kept
-    let (bad_url, _, stop2, h2) = spawn_http_server(body.clone(), ServerMode::RangeOk);
+    let bad_srv = spawn_http_server(body.clone(), ServerMode::RangeOk);
     let bad_install = photon_cmd(&home)
         .args([
             "engine",
@@ -551,15 +630,14 @@ fn loopback_cli_install_redirect_checksum_mismatch_and_non_range_fallback() {
             "dxmt",
             "mock-bad",
             "--url",
-            &format!("{bad_url}/bad.tar.gz"),
+            &format!("{}/bad.tar.gz", bad_srv.base_url),
             "--sha256",
             "0000000000000000000000000000000000000000000000000000000000000000",
             "--no-proxy",
         ])
         .output()
         .unwrap();
-    stop2.store(true, Ordering::Relaxed);
-    let _ = h2.join();
+    drop(bad_srv);
     assert!(!bad_install.status.success());
     assert!(
         String::from_utf8_lossy(&bad_install.stderr)
@@ -570,7 +648,7 @@ fn loopback_cli_install_redirect_checksum_mismatch_and_non_range_fallback() {
     assert!(!home.join("cache/downloads/bad.tar.gz").exists());
 
     // 3. Non-Range (200 OK) fallback -> succeeds
-    let (norange_url, _, stop3, h3) = spawn_http_server(body, ServerMode::NoRange200Only);
+    let norange_srv = spawn_http_server(body, ServerMode::NoRange200Only);
     let fallback_install = photon_cmd(&home)
         .args([
             "engine",
@@ -578,15 +656,14 @@ fn loopback_cli_install_redirect_checksum_mismatch_and_non_range_fallback() {
             "dxmt",
             "mock-norange",
             "--url",
-            &format!("{norange_url}/norange.tar.gz"),
+            &format!("{}/norange.tar.gz", norange_srv.base_url),
             "--sha256",
             &sha256,
             "--no-proxy",
         ])
         .output()
         .unwrap();
-    stop3.store(true, Ordering::Relaxed);
-    let _ = h3.join();
+    drop(norange_srv);
     assert!(
         fallback_install.status.success(),
         "stderr: {}",
@@ -623,16 +700,24 @@ fn loopback_winetricks_deps_install_idempotency_and_rollback_hint() {
     )
     .unwrap();
 
-    // Serve mock winetricks script over loopback HTTP
-    let script = b"#!/bin/sh\ndep=\"$3\"\nif [ \"$dep\" = \"bad_verb\" ]; then echo fail >&2; exit 3; fi\nexit 0\n".to_vec();
+    // Serve mock winetricks script over loopback HTTP and record env isolation
+    let env_log = tmp.path().join("wt_env.log");
+    let script = format!(
+        "#!/bin/sh\ndep=\"$3\"\nprintf 'WINEARCH=%s\\nWINEDLLPATH=%s\\nWINETRICKS_TMP=%s\\n' \"$WINEARCH\" \"$WINEDLLPATH\" \"$WINETRICKS_TMP\" > '{}'\nif [ \"$dep\" = \"bad_verb\" ]; then echo fail >&2; exit 3; fi\nexit 0\n",
+        env_log.display()
+    )
+    .into_bytes();
     let wt_tmp = tmp.path().join("wt-src.sh");
     fs::write(&wt_tmp, &script).unwrap();
     let wt_sha = compute_file_sha256(&wt_tmp).unwrap();
-    let (base_url, reqs, stop, handle) = spawn_http_server(script, ServerMode::NoRange200Only);
-    let wt_url = format!("{base_url}/winetricks");
+    let srv = spawn_http_server(script, ServerMode::NoRange200Only);
+    let wt_url = format!("{}/winetricks", srv.base_url);
 
-    // 1. Install fake_vcrun and fake_dx with pinned --winetricks-sha256
+    // 1. Install fake_vcrun and fake_dx with hostile inherited env vars & pinned --winetricks-sha256
     let out = photon_cmd(&home)
+        .env("WINEARCH", "win32")
+        .env("WINEDLLPATH", "/bad")
+        .env("WINETRICKS_TMP", "/bad")
         .args([
             "prefix",
             "deps",
@@ -653,6 +738,10 @@ fn loopback_winetricks_deps_install_idempotency_and_rollback_hint() {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let recorded_env = fs::read_to_string(&env_log).expect("mock winetricks env log");
+    assert!(recorded_env.contains("WINEARCH=win64\n"), "env: {recorded_env}");
+    assert!(recorded_env.contains("WINEDLLPATH=\n"), "env: {recorded_env}");
+    assert!(recorded_env.contains("WINETRICKS_TMP=\n"), "env: {recorded_env}");
     let wt_bin = home.join("cache/tools/winetricks");
     assert!(wt_bin.is_file());
     #[cfg(unix)]
@@ -689,7 +778,7 @@ fn loopback_winetricks_deps_install_idempotency_and_rollback_hint() {
     assert!(list_txt.contains("fake_dx"));
 
     // 2. Second run skips already-installed deps with ZERO additional HTTP requests
-    let before = reqs.load(Ordering::Relaxed);
+    let before = srv.req_count.load(Ordering::Relaxed);
     let out2 = photon_cmd(&home)
         .args([
             "prefix",
@@ -705,7 +794,7 @@ fn loopback_winetricks_deps_install_idempotency_and_rollback_hint() {
         .output()
         .unwrap();
     assert!(out2.status.success());
-    assert_eq!(reqs.load(Ordering::Relaxed), before);
+    assert_eq!(srv.req_count.load(Ordering::Relaxed), before);
 
     // 3. Failing verb exits non-zero with rollback snapshot command hint
     let fail_out = photon_cmd(&home)
@@ -747,9 +836,43 @@ fn loopback_winetricks_deps_install_idempotency_and_rollback_hint() {
     assert!(
         String::from_utf8_lossy(&post_restore_deps.stdout).contains("no deps installed")
     );
+}
 
-    stop.store(true, Ordering::Relaxed);
-    let _ = handle.join();
+#[test]
+fn loopback_winetricks_tamper_recovery_and_sha256_mismatch() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("photon-home");
+    let script = b"#!/bin/sh\nexit 0\n".to_vec();
+    let wt_src = tmp.path().join("wt.sh");
+    fs::write(&wt_src, &script).unwrap();
+    let valid_sha = compute_file_sha256(&wt_src).unwrap();
+    let srv = spawn_http_server(script.clone(), ServerMode::NoRange200Only);
+    let url = format!("{}/winetricks", srv.base_url);
+
+    let paths = photon::paths::PhotonPaths::resolve_from_env(Some(&home), None, None, None, None)
+        .unwrap();
+    paths.ensure_dirs().unwrap();
+
+    // Seed a tampered cached winetricks script
+    let wt_bin = paths.winetricks_bin();
+    fs::create_dir_all(wt_bin.parent().unwrap()).unwrap();
+    fs::write(&wt_bin, b"#!/bin/sh\necho tampered\n").unwrap();
+
+    // 1. Mismatched sha256 fails cleanly with ChecksumMismatch
+    let wrong_sha = "0".repeat(64);
+    let err = photon::prefix::deps::ensure_winetricks(&paths, Some(&url), Some(&wrong_sha), false)
+        .expect_err("mismatched sha256 must fail");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("checksum mismatch"),
+        "err: {err}"
+    );
+
+    // 2. Valid sha256 recovers automatically by re-downloading over the tampered cache
+    let recovered =
+        photon::prefix::deps::ensure_winetricks(&paths, Some(&url), Some(&valid_sha), false)
+            .expect("ensure_winetricks must recover from tampered cache");
+    assert_eq!(fs::read(&recovered).unwrap(), script);
+    assert_eq!(compute_file_sha256(&recovered).unwrap(), valid_sha);
 }
 
 #[test]
@@ -843,8 +966,21 @@ fn community_recipes_local_validate_sync_search_apply_and_run_by_id() {
         .unwrap();
     assert!(dry.status.success(), "stderr: {}", String::from_utf8_lossy(&dry.stderr));
     let dry_txt = String::from_utf8_lossy(&dry.stdout);
-    assert!(dry_txt.contains("Heaven.exe"));
-    assert!(dry_txt.contains("DXMT_METAL_SHADER_CACHE_PATH="));
+    assert!(dry_txt.contains("Heaven.exe"), "dry_txt: {dry_txt}");
+    assert!(
+        dry_txt.contains("DXMT_METAL_SHADER_CACHE_PATH="),
+        "dry_txt: {dry_txt}"
+    );
+    assert!(dry_txt.contains("workdir:"), "dry_txt: {dry_txt}");
+    assert!(dry_txt.contains("MTL_HUD_ENABLED=1"), "dry_txt: {dry_txt}");
+    assert!(!dry_txt.contains("WINEARCH="), "wow64 must omit WINEARCH: {dry_txt}");
+    assert!(
+        dry_txt
+            .lines()
+            .find(|l| l.starts_with("env_remove:"))
+            .is_some_and(|l| l.contains("WINEARCH")),
+        "wow64 must remove inherited WINEARCH: {dry_txt}"
+    );
 }
 
 #[test]
@@ -875,6 +1011,8 @@ fn loopback_community_recipes_http_sync_apply_and_tamper_rejection() {
                 Err(_) => break,
             };
             let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
             let mut reader = BufReader::new(match stream.try_clone() {
                 Ok(c) => c,
                 Err(_) => continue,
@@ -917,6 +1055,23 @@ fn loopback_community_recipes_http_sync_apply_and_tamper_rejection() {
         }
     });
 
+    struct InlineServerGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+    impl Drop for InlineServerGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let _server_guard = InlineServerGuard {
+        stop: Arc::clone(&stop),
+        handle: Some(handle),
+    };
+
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("photon-home");
 
@@ -951,9 +1106,6 @@ fn loopback_community_recipes_http_sync_apply_and_tamper_rejection() {
             .contains("checksum mismatch")
     );
     assert!(!home.join("config/recipes/unigine-superposition.toml").exists());
-
-    stop.store(true, Ordering::Relaxed);
-    let _ = handle.join();
 }
 
 #[test]
@@ -1066,7 +1218,14 @@ headless_safe = true
         .unwrap();
     assert!(dry.status.success(), "stderr: {}", String::from_utf8_lossy(&dry.stderr));
     let dry_txt = String::from_utf8_lossy(&dry.stdout);
-    assert!(dry_txt.contains("DYLD_FALLBACK_LIBRARY_PATH="));
+    let expected_ext = format!(
+        "DYLD_FALLBACK_LIBRARY_PATH={}:/usr/lib",
+        gptk.join("redist/lib/external").display()
+    );
+    assert!(
+        dry_txt.contains(&expected_ext),
+        "expected {expected_ext} in:\n{dry_txt}"
+    );
     assert!(dry_txt.contains("d3d11=n,b"));
     assert!(dry_txt.contains("d3d12=n,b"));
     assert!(dry_txt.contains("dxgi=n,b"));
@@ -1095,6 +1254,50 @@ headless_safe = true
     assert!(!home.join("data/engines/d3dmetal/gptk2").exists());
     // External GPTK directory MUST remain completely untouched!
     assert!(gptk.join("redist/lib/external/libd3dshared.dylib").is_file());
+
+    // 5. Re-import, remove external directory, confirm `photon run --dry-run` fails cleanly
+    assert!(
+        photon_cmd(&home)
+            .args(["engine", "import", "d3dmetal", "--id", "gptk-gone", "--path"])
+            .arg(&gptk)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    fs::remove_dir_all(&gptk).unwrap();
+    let gone_recipe = tmp.path().join("d3dmetal-gone.toml");
+    fs::write(
+        &gone_recipe,
+        r#"
+schema_version = 1
+[game]
+id = "gptk-gone-game"
+exe = "game.exe"
+[engine]
+wine = "sikarugir-10.0_8"
+sync = "auto"
+[graphics]
+backend = "d3dmetal"
+version = "gptk-gone"
+hud = false
+"#,
+    )
+    .unwrap();
+    let unmounted_dry = photon_cmd(&home)
+        .args(["run"])
+        .arg(&gone_recipe)
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+    assert!(!unmounted_dry.status.success());
+    assert!(
+        String::from_utf8_lossy(&unmounted_dry.stderr)
+            .to_ascii_lowercase()
+            .contains("unmounted"),
+        "stderr: {}",
+        String::from_utf8_lossy(&unmounted_dry.stderr)
+    );
 }
 
 #[test]

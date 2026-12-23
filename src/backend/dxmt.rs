@@ -44,6 +44,12 @@ fn copy_matching_files_with_backup(
         }
         return Ok(0);
     }
+    if fs::symlink_metadata(dst_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(PhotonError::InvalidRecipe(format!(
+            "refusing to write into symlinked target directory: {}",
+            dst_dir.display()
+        )));
+    }
 
     let mut copied = 0usize;
     let entries = fs::read_dir(src_dir).map_err(|source| PhotonError::Io {
@@ -375,6 +381,14 @@ mod tests {
         assert!(matches!(
             backend.install_to_prefix(overlay_tmp.path(), PrefixArch::Win64),
             Err(PhotonError::InvalidRecipe(_))
+        ));
+
+        // Present but empty required directory must also fail
+        fs::create_dir_all(dxmt_tmp.path().join("x86_64-unix")).unwrap();
+        fs::create_dir_all(overlay_tmp.path().join("lib/wine/x86_64-unix")).unwrap();
+        assert!(matches!(
+            backend.install_to_overlay(overlay_tmp.path()),
+            Err(PhotonError::InvalidRecipe(ref m)) if m.contains("no *.so")
         ));
     }
 

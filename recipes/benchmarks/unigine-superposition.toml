@@ -14,10 +14,14 @@ exe_rel = "bin/superposition.exe"
 args = [
   "-data_path", "../data/",
   "-video_app", "direct3d11",
-  "-video_fullscreen", "0",
-  "-video_width", "1280",
-  "-video_height", "720",
   "-sound_app", "null",
+  "-api", "directx",
+  "-quality", "low",
+  "-textures", "low",
+  "-fullscreen", "0",
+  "-resolution", "1280x720",
+  "-sound", "0",
+  "-mode", "default",
 ]
 workdir_rel = "bin"
 

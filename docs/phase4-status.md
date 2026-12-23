@@ -28,13 +28,14 @@
   - 启动游戏前自动 `suspend_and_run`（释放终端给 Wine），退出后安全恢复 TUI 并刷新状态。
   - 快照恢复/删除强制二次确认（按 `y` 确认，任意键取消）。
   - 纯函数 `draw_ui` 支持 `ratatui::backend::TestBackend` 零 PTY 确定性单测。
+  - **延后项（Phase 5+）**：TUI 交互式配方表单编辑器、实时日志流面板，以及 `dxvk`（Vulkan/MoltenVK）图形后端。
 
 ---
 
 ## 2. 自动化验证指标
 
-- **`cargo test --offline --lib`**：**88 passed; 0 failed**
-- **`cargo test --offline --test cli_integration`**：**8 passed; 0 failed**（含 Loopback HTTP 分片续传、社区配方篡改拒绝、`winetricks` 幂等与回滚、`d3dmetal` 外部导入与 `photon tui --help`）
+- **`cargo test --offline --lib`**：**91 passed; 0 failed**
+- **`cargo test --offline --test cli_integration`**：**10 passed; 0 failed**（含 Loopback HTTP 分片续传、社区配方篡改拒绝、`winetricks` 幂等与回滚、`d3dmetal` 外部导入与 `photon tui --help`）
 - **`cargo clippy --offline --all-targets -- -D warnings`**：**0 warnings, 0 errors**
 - **`unsafe` 审计**（`grep -rn "unsafe " src/ tests/`）：**0 处 `unsafe` 代码**
 
