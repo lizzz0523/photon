@@ -15,7 +15,7 @@
   - `d3dmetal`：合规挂载外部 Apple GPTK / D3DMetal 目录（**零二进制拷贝**，符号链接只读引用）。
   - `builtin`：Wine 原生 OpenGL-on-Metal / WineD3D 渲染管线。
 - **零全局环境污染**：默认遵循 XDG 目录规范（`~/.config/photon`、`~/.local/share/photon`、`~/.cache/photon`），也可通过 `PHOTON_HOME` 一键实现 100% 便携与目录隔离；不改动系统 `brew`、`python` 或全局 `winetricks`。
-- **内置纯 Rust 下载器与固定版本依赖**：自带 HTTP/1.1 多分片断点续传与 SHA256 校验（支持 HTTP / SOCKS5 代理及 `--no-proxy`），并锁定 `winetricks` 正式版本 `20260125`（SHA256 校验）。
+- **内置纯 Rust 下载器与固定版本依赖**：自带 HTTP/1.1 多分片断点续传与 SHA256 校验（支持 HTTP / SOCKS5 代理及 `--no-proxy`），并锁定 `winetricks` 版本 `20260125`（SHA256 校验）。
 - **进程级隔离与安全实现**：支持 Wine `AppDefaults` 单进程 DLL 覆写与优雅的 `wineserver` 进程回收（超时 / 中断可控）；纯 Rust 编写，全程 **0 `unsafe`**、**0 `tokio`**、**0 生产路径 `unwrap()`**。
 - **轻量交互式 TUI**：内置基于 `ratatui` 的终端界面（`photon tui`），一站式浏览配方、引擎、快照与环境体检。
 
@@ -46,9 +46,9 @@ cargo build --release
 
 > **提示**：如需将 Photon 全部数据、缓存与配置完全隔离在指定目录，只需在命令前加上 `PHOTON_HOME=/path/to/photon-home`（或导出到当前 Shell）。
 
-### 2. 安装引擎（官方已验证目录）
+### 2. 安装引擎
 
-查看内置的已验证引擎目录并下载安装（自动校验大小与 SHA256）：
+查看内置引擎目录并下载安装（自动校验大小与 SHA256）：
 
 ```bash
 photon engine available
@@ -65,6 +65,8 @@ photon engine install dxmt v0.81
 ### 3. 准备游戏配方（二选一）
 
 #### 方式 A：使用内置/社区配方仓库
+
+完整配方清单与实机测试记录见 [recipes/README.md](recipes/README.md)：
 
 ```bash
 # 从本地仓库（或远端 HTTPS 仓库）同步索引
@@ -261,7 +263,7 @@ photon engine import d3dmetal --id gptk --path /path/to/game-porting-toolkit
 | :--- | :--- | :--- |
 | **诊断与路径** | `photon paths [--json]` | 查看解析后的 Config / Data / Cache 目录 |
 | | `photon doctor` | 检查 Rosetta 2、APFS CoW、引擎完整性、`winetricks` 与 `cabextract` |
-| **引擎管理** | `photon engine available [wine\|dxmt]` | 列出内置已验证引擎目录 |
+| **引擎管理** | `photon engine available [wine\|dxmt]` | 列出内置引擎目录 |
 | | `photon engine install <wine\|dxmt> <id> [--url] [--sha256] [--workers] [--no-proxy]` | 下载、校验并注册引擎 |
 | | `photon engine register <wine\|dxmt> --id <id> --path <dir>` | 注册本地已解压的引擎 |
 | | `photon engine import d3dmetal --id <id> --path <gptk_dir>` | 只读引用挂载外部 D3DMetal（GPTK） |
@@ -289,18 +291,6 @@ photon engine import d3dmetal --id gptk --path /path/to/game-porting-toolkit
 
 ---
 
-## 实机已验证游戏与基准
-
-以下均在 **Apple M2 Pro（32 GB RAM，macOS 26.7.1，APFS + Rosetta 2）** 上通过真实运行验收：
-
-| 游戏 / 基准 | 架构 | 图形链路 | Wine / 后端 | 验证结果 |
-| :--- | :--- | :--- | :--- | :--- |
-| **Unigine Superposition 1.1** | 64 位 | Direct3D 11 → Metal | `sikarugir-10.0_8` + `dxmt v0.81` | `Apple M2 Pro` + `D3D_FEATURE_LEVEL_11_1` + `[libMTLHud]` 正常挂载，无 `wined3d` 回退（[模板](recipes/benchmarks/unigine-superposition.toml)） |
-| **Unigine Heaven 4.0** | 32 位 WoW64 | Direct3D 11 → Metal | `sikarugir-10.0_8` + `dxmt v0.81` | `Apple M2 Pro` + `D3D_FEATURE_LEVEL_11_1` + `[libMTLHud]` 3D 曲面细分场景稳定运行（[模板](recipes/benchmarks/unigine-heaven.toml)） |
-| **Celeste 64 v1.1.1** | 64 位（.NET 8） | OpenGL 4.1 → Metal + CoreAudio | `sikarugir-10.0_8` + `builtin` | 需在 `[env]` 设置 `DOTNET_EnableWriteXorExecute = "0"`，音频（FMOD）与资源加载正常，零崩溃 |
-
----
-
 ## 常见问题排查
 
 - **启动前想先看究竟会执行什么？**
@@ -324,7 +314,7 @@ photon engine import d3dmetal --id gptk --path /path/to/game-porting-toolkit
 - Phase 2（MVP 架构设计与完成记录）：[docs/phase2-design.md](docs/phase2-design.md) · [docs/phase2-status.md](docs/phase2-status.md)
 - Phase 3（快照、进程隔离、下载器与依赖）：[docs/phase3-design.md](docs/phase3-design.md) · [docs/phase3-status.md](docs/phase3-status.md)
 - Phase 4（社区配方、D3DMetal 挂载与 TUI）：[docs/phase4-design.md](docs/phase4-design.md) · [docs/phase4-status.md](docs/phase4-status.md)
-- 内置配方仓库：[recipes/index.toml](recipes/index.toml)
+- 配方仓库与实机测试清单：[recipes/README.md](recipes/README.md) · [recipes/index.toml](recipes/index.toml)
 
 ### 本地开发与测试
 

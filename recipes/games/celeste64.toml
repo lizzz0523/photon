@@ -1,0 +1,29 @@
+schema_version = 1
+
+[meta]
+id = "celeste64"
+name = "Celeste 64: Fragments of the Mountain"
+category = "game"
+tags = ["opengl", "builtin", "64bit", "indie", "itch.io", "dotnet8"]
+verified_os = "macOS"
+verified_chip = "Apple M2 Pro"
+notes = "Setting DOTNET_EnableWriteXorExecute=0 resolves the .NET 8 W^X stall after loading FosterPlatform.dll under Wine 10 + Rosetta 2 (OpenGL 4.1 on Metal + CoreAudio FMOD)."
+
+[game]
+exe_rel = "Celeste64.exe"
+args = []
+
+[engine]
+wine = "sikarugir-10.0_8"
+sync = "auto"
+
+[graphics]
+backend = "builtin"
+hud = true
+
+[prefix]
+arch = "win64"
+mode = "exclusive"
+
+[env]
+DOTNET_EnableWriteXorExecute = "0"

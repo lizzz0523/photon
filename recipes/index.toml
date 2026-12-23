@@ -21,3 +21,14 @@ tags = ["dx11", "dxmt", "32bit", "wow64", "benchmark"]
 wine = "sikarugir-10.0_8"
 backend = "dxmt"
 arch = "wow64"
+
+[[entries]]
+id = "celeste64"
+name = "Celeste 64: Fragments of the Mountain"
+category = "game"
+path = "games/celeste64.toml"
+sha256 = "3a8b03faa128fa00f63f36a3bfaf160d951a1fb4f8e1486740eeb090e48725bf"
+tags = ["opengl", "builtin", "64bit", "indie", "itch.io", "dotnet8"]
+wine = "sikarugir-10.0_8"
+backend = "builtin"
+arch = "win64"
