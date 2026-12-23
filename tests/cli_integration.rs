@@ -921,6 +921,18 @@ fn community_recipes_local_validate_sync_search_apply_and_run_by_id() {
         .unwrap();
     assert!(apply.status.success(), "stderr: {}", String::from_utf8_lossy(&apply.stderr));
 
+    // 4b. validate by bare <game_id>
+    let validate_id = photon_cmd(&home)
+        .args(["recipe", "validate", "unigine-heaven"])
+        .output()
+        .unwrap();
+    assert!(
+        validate_id.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&validate_id.stderr)
+    );
+    assert!(String::from_utf8_lossy(&validate_id.stdout).contains("valid recipe: id=unigine-heaven"));
+
     // 5. list shows unigine-heaven
     let list = photon_cmd(&home).args(["recipe", "list"]).output().unwrap();
     assert!(list.status.success());

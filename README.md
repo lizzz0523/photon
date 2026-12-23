@@ -126,7 +126,7 @@ photon run celeste64.toml --dry-run
 photon run celeste64.toml --hud
 ```
 
-> 对于已通过 `photon recipe apply` 存入 `config/recipes/` 的配方，后续命令直接传 `<game_id>` 即可（例如 `photon run unigine-superposition --hud`）。
+> 对于已通过 `photon recipe apply` 存入 `config/recipes/` 的配方，`validate`、`init` 和 `run` 均支持直接传 `<game_id>`（例如 `photon run unigine-superposition --hud`）。
 
 ### 5. 快照回滚
 
@@ -270,7 +270,7 @@ photon engine import d3dmetal --id gptk --path /path/to/game-porting-toolkit
 | | `photon engine list` | 列出所有已注册/已挂载引擎及其能力标志 |
 | | `photon engine inspect <wine\|dxmt\|d3dmetal> <id>` | 查看引擎详情及正在引用它的 Overlay / Prefix |
 | | `photon engine rm <wine\|dxmt\|d3dmetal> <id> [--force]` | 卸载引擎（默认受活跃引用保护） |
-| **配方管理** | `photon recipe validate <path>` | 校验单个 `game.toml` v1 配方 |
+| **配方管理** | `photon recipe validate <recipe>` | 校验单个 `game.toml` v1 配方 |
 | | `photon recipe validate-all <dir>` | 校验整个静态配方仓库及 `index.toml` SHA256 |
 | | `photon recipe list` | 列出 `config/recipes/` 中的本地配方 |
 | | `photon recipe sync [--source <url\|dir>] [--no-proxy]` | 同步社区/本地配方索引到缓存 |

@@ -66,7 +66,7 @@ pub enum Commands {
 
     /// Initialize prefix and runtime overlay for a recipe
     Init {
-        /// Path to game.toml recipe
+        /// Path to game.toml file or local recipe <game_id>
         recipe: PathBuf,
         /// Skip installing [prefix].deps via winetricks
         #[arg(long)]
@@ -75,7 +75,7 @@ pub enum Commands {
 
     /// Launch a game from a recipe
     Run {
-        /// Path to game.toml recipe
+        /// Path to game.toml file or local recipe <game_id>
         recipe: PathBuf,
         #[arg(long, conflicts_with = "no_hud")]
         hud: bool,
@@ -113,8 +113,8 @@ pub enum Commands {
 pub enum RecipeCommands {
     /// Validate a game.toml v1 recipe
     Validate {
-        /// Path to game.toml file
-        path: PathBuf,
+        /// Path to game.toml file or local recipe <game_id>
+        recipe: PathBuf,
     },
     /// List locally applied recipes in config/recipes/
     List,
@@ -325,9 +325,16 @@ pub fn run() -> Result<()> {
             Ok(())
         }
         Commands::Recipe {
-            command: RecipeCommands::Validate { path },
+            command: RecipeCommands::Validate { recipe },
         } => {
-            let recipe = Recipe::from_file(&path)?;
+            let resolved = if recipe.is_file() {
+                recipe
+            } else {
+                PhotonPaths::resolve()
+                    .and_then(|paths| resolve_recipe_path(&paths, &recipe))
+                    .unwrap_or(recipe)
+            };
+            let recipe = Recipe::from_file(&resolved)?;
             println!(
                 "valid recipe: id={} schema=v{} wine={} backend={:?}{} sync={:?} mode={:?}",
                 recipe.game.id,
