@@ -17,7 +17,7 @@ use crate::recipe::{
 };
 
 pub const DEFAULT_RECIPES_SOURCE: &str =
-    "https://raw.githubusercontent.com/lizzz0523/photon/master/recipes";
+    "https://raw.githubusercontent.com/lizzz0523/photon/main/recipes";
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
