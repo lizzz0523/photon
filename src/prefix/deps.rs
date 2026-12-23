@@ -17,8 +17,11 @@ use crate::prefix::snapshot::{allocate_auto_snapshot_id, create_snapshot};
 use crate::prefix::{HEADLESS_DLL_OVERRIDES, PREFIX_MANIFEST, PrefixMetadata, kill_wineserver};
 use crate::recipe::{PrefixArch, validate_dep_name, validate_game_id};
 
+pub const WINETRICKS_VERSION: &str = "20260125";
 pub const WINETRICKS_URL: &str =
-    "https://raw.githubusercontent.com/Winetricks/winetricks/master/src/winetricks";
+    "https://raw.githubusercontent.com/Winetricks/winetricks/20260125/src/winetricks";
+pub const WINETRICKS_SHA256: &str =
+    "431f82fc74000e6c864409f1d8fb495d696c03928808e3e8acffc45179312a7b";
 
 #[derive(Debug, Clone)]
 pub struct DepsOptions {
@@ -54,6 +57,13 @@ pub fn ensure_winetricks(
     sha256_override: Option<&str>,
     use_proxy: bool,
 ) -> Result<PathBuf> {
+    let effective_sha256 = match sha256_override {
+        Some(h) => Some(h),
+        None if url_override.is_none() => Some(WINETRICKS_SHA256),
+        None => None,
+    };
+    let effective_url = url_override.unwrap_or(WINETRICKS_URL);
+
     let dest = paths.winetricks_bin();
     if let Ok(meta) = fs::symlink_metadata(&dest) {
         if meta.file_type().is_symlink() {
@@ -63,7 +73,7 @@ pub fn ensure_winetricks(
             )));
         }
         if meta.is_file() && meta.len() > 0 {
-            let hash_ok = match sha256_override {
+            let hash_ok = match effective_sha256 {
                 Some(expected) => compute_file_sha256(&dest)?
                     .eq_ignore_ascii_case(expected.trim()),
                 None => true,
@@ -72,13 +82,17 @@ pub fn ensure_winetricks(
                 ensure_executable(&dest)?;
                 return Ok(dest);
             }
+            warn!(
+                path = %dest.display(),
+                "cached winetricks failed SHA256 verification; re-downloading"
+            );
         }
     }
 
-    if sha256_override.is_none() {
+    if url_override.is_some() && sha256_override.is_none() {
         warn!(
-            url = url_override.unwrap_or(WINETRICKS_URL),
-            "downloading winetricks without --winetricks-sha256 checksum pinning"
+            url = effective_url,
+            "downloading custom winetricks URL without --winetricks-sha256 checksum pinning"
         );
     }
 
@@ -88,11 +102,8 @@ pub fn ensure_winetricks(
         source,
     })?;
 
-    let mut cfg = DownloadConfig::new(
-        url_override.unwrap_or(WINETRICKS_URL).to_string(),
-        dest.clone(),
-    );
-    cfg.expected_sha256 = sha256_override.map(str::to_string);
+    let mut cfg = DownloadConfig::new(effective_url.to_string(), dest.clone());
+    cfg.expected_sha256 = effective_sha256.map(str::to_string);
     cfg.workers = 1;
     cfg.use_proxy = use_proxy;
 
@@ -523,6 +534,7 @@ mod tests {
         )
         .unwrap();
         ensure_executable(&mock_wt).unwrap();
+        let mock_wt_sha = compute_file_sha256(&mock_wt).unwrap();
 
         let overlay = OverlayRuntime {
             overlay_dir: tmp.path().join("overlay"),
@@ -544,6 +556,7 @@ mod tests {
             &["dep_a".to_string(), "fail_verb".to_string()],
             DepsOptions {
                 auto_snapshot: true,
+                winetricks_sha256: Some(mock_wt_sha),
                 timeout_secs: 15,
                 ..Default::default()
             },
@@ -611,5 +624,37 @@ mod tests {
 
         let err = ensure_winetricks(&paths, None, None, false).expect_err("symlink refused");
         assert!(matches!(err, PhotonError::InvalidRecipe(ref m) if m.contains("symlink")));
+    }
+
+    #[test]
+    fn winetricks_constants_are_pinned_to_release_tag() {
+        assert!(!WINETRICKS_URL.contains("/master/"));
+        assert!(WINETRICKS_URL.contains(WINETRICKS_VERSION));
+        assert_eq!(WINETRICKS_SHA256.len(), 64);
+        assert!(
+            WINETRICKS_SHA256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+    }
+
+    #[test]
+    fn ensure_winetricks_detects_tampered_cache_and_redownloads() {
+        let tmp = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(tmp.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+        fs::create_dir_all(paths.tools_dir()).unwrap();
+        fs::write(paths.winetricks_bin(), b"tampered-bytes").unwrap();
+
+        // Pointing at an unreachable URL proves ensure_winetricks refused to reuse tampered bytes
+        // and attempted re-download instead.
+        let err = ensure_winetricks(
+            &paths,
+            Some("http://127.0.0.1:1/winetricks"),
+            Some(WINETRICKS_SHA256),
+            false,
+        )
+        .expect_err("tampered cache must trigger re-download");
+        assert!(matches!(err, PhotonError::DownloadFailed { .. }), "got {err:?}");
     }
 }

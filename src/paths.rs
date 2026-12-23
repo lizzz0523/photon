@@ -154,6 +154,18 @@ impl PhotonPaths {
         self.tools_dir().join("winetricks")
     }
 
+    pub fn community_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("community")
+    }
+
+    pub fn community_index_file(&self) -> PathBuf {
+        self.community_cache_dir().join("index.toml")
+    }
+
+    pub fn community_source_file(&self) -> PathBuf {
+        self.community_cache_dir().join("source.toml")
+    }
+
     pub fn ensure_dirs(&self) -> Result<()> {
         let all_dirs = [
             self.config_dir.clone(),

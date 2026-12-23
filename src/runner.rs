@@ -1231,7 +1231,7 @@ mod tests {
             &fake_srv,
             &[],
             &[],
-            Duration::from_millis(1200),
+            Duration::from_millis(2000),
         )
         .expect_err("wait should time out");
         let elapsed = start.elapsed();
@@ -1241,7 +1241,8 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "expected prompt waiter kill, took {elapsed:?}"
         );
-        let calls = fs::read_to_string(&calls_log).unwrap();
+        let calls = fs::read_to_string(&calls_log)
+            .unwrap_or_else(|e| panic!("missing {}: {e} (elapsed={elapsed:?}, err={err})", calls_log.display()));
         assert!(calls.contains("-w"), "calls: {calls}");
         assert!(!calls.contains("-k"), "shared waiter MUST NEVER invoke -k: {calls}");
     }

@@ -1,0 +1,36 @@
+schema_version = 1
+
+[meta]
+id = "unigine-superposition"
+name = "Unigine Superposition"
+category = "benchmark"
+tags = ["dx11", "dxmt", "64bit", "benchmark"]
+verified_os = "macOS"
+verified_chip = "Apple M2 Pro"
+notes = "Verified 64-bit D3D11 DXMT benchmark template (1280x720 windowed, null audio)."
+
+[game]
+exe_rel = "bin/superposition.exe"
+args = [
+  "-data_path", "../data/",
+  "-video_app", "direct3d11",
+  "-video_fullscreen", "0",
+  "-video_width", "1280",
+  "-video_height", "720",
+  "-sound_app", "null",
+]
+workdir_rel = "bin"
+
+[engine]
+wine = "sikarugir-10.0_8"
+sync = "auto"
+
+[graphics]
+backend = "dxmt"
+version = "v0.81"
+hud = true
+
+[prefix]
+arch = "win64"
+mode = "exclusive"
+headless_safe = true

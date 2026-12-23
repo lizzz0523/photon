@@ -1,0 +1,23 @@
+schema_version = 1
+
+[[entries]]
+id = "unigine-superposition"
+name = "Unigine Superposition"
+category = "benchmark"
+path = "benchmarks/unigine-superposition.toml"
+sha256 = "0997cc6a67ccf69ce88b1746414fcb23408545991e9c5153a4f9d08ad9e7d848"
+tags = ["dx11", "dxmt", "64bit", "benchmark"]
+wine = "sikarugir-10.0_8"
+backend = "dxmt"
+arch = "win64"
+
+[[entries]]
+id = "unigine-heaven"
+name = "Unigine Heaven 4.0"
+category = "benchmark"
+path = "benchmarks/unigine-heaven.toml"
+sha256 = "f60f64ca0f978fcdfe1ef3e80ce36690011c49c762bef647f675f7b6fe314ad7"
+tags = ["dx11", "dxmt", "32bit", "wow64", "benchmark"]
+wine = "sikarugir-10.0_8"
+backend = "dxmt"
+arch = "wow64"

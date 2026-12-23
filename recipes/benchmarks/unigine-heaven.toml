@@ -1,0 +1,40 @@
+schema_version = 1
+
+[meta]
+id = "unigine-heaven"
+name = "Unigine Heaven 4.0"
+category = "benchmark"
+tags = ["dx11", "dxmt", "32bit", "wow64", "benchmark"]
+verified_os = "macOS"
+verified_chip = "Apple M2 Pro"
+notes = "Verified 32-bit WoW64 D3D11 DXMT tessellation benchmark template (1280x720 windowed, null audio)."
+
+[game]
+exe_rel = "bin/Heaven.exe"
+args = [
+  "-data_path", "../",
+  "-engine_config", "../data/heaven_4.0.cfg",
+  "-system_script", "heaven/unigine.cpp",
+  "-sound_app", "null",
+  "-video_app", "direct3d11",
+  "-video_mode", "-1",
+  "-video_width", "1280",
+  "-video_height", "720",
+  "-video_fullscreen", "0",
+  "-extern_define", "RELEASE,LANGUAGE_EN,QUALITY_MEDIUM,TESSELLATION_NORMAL",
+]
+workdir_rel = "bin"
+
+[engine]
+wine = "sikarugir-10.0_8"
+sync = "auto"
+
+[graphics]
+backend = "dxmt"
+version = "v0.81"
+hud = true
+
+[prefix]
+arch = "wow64"
+mode = "exclusive"
+headless_safe = true

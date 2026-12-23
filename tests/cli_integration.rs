@@ -751,3 +751,207 @@ fn loopback_winetricks_deps_install_idempotency_and_rollback_hint() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn community_recipes_local_validate_sync_search_apply_and_run_by_id() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("photon-home");
+    let repo_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("recipes");
+
+    // 1. validate-all on repo's own recipes/
+    let val = photon_cmd(&home)
+        .args(["recipe", "validate-all"])
+        .arg(&repo_dir)
+        .output()
+        .unwrap();
+    assert!(val.status.success(), "stderr: {}", String::from_utf8_lossy(&val.stderr));
+    let val_txt = String::from_utf8_lossy(&val.stdout);
+    assert!(val_txt.contains("unigine-superposition"));
+    assert!(val_txt.contains("unigine-heaven"));
+
+    // 2. sync from local directory
+    let sync = photon_cmd(&home)
+        .args(["recipe", "sync", "--source"])
+        .arg(&repo_dir)
+        .output()
+        .unwrap();
+    assert!(sync.status.success(), "stderr: {}", String::from_utf8_lossy(&sync.stderr));
+    assert!(String::from_utf8_lossy(&sync.stdout).contains("2 entries"));
+
+    // 3. search heaven
+    let search = photon_cmd(&home)
+        .args(["recipe", "search", "heaven"])
+        .output()
+        .unwrap();
+    assert!(search.status.success());
+    let search_txt = String::from_utf8_lossy(&search.stdout);
+    assert!(search_txt.contains("unigine-heaven"));
+    assert!(!search_txt.contains("unigine-superposition"));
+
+    // 4. apply unigine-heaven --game-dir <tmp>/heaven
+    let game_dir = tmp.path().join("heaven");
+    let apply = photon_cmd(&home)
+        .args(["recipe", "apply", "unigine-heaven", "--game-dir"])
+        .arg(&game_dir)
+        .output()
+        .unwrap();
+    assert!(apply.status.success(), "stderr: {}", String::from_utf8_lossy(&apply.stderr));
+
+    // 5. list shows unigine-heaven
+    let list = photon_cmd(&home).args(["recipe", "list"]).output().unwrap();
+    assert!(list.status.success());
+    assert!(String::from_utf8_lossy(&list.stdout).contains("unigine-heaven"));
+
+    // 6. register mock engines matching template and run --dry-run BY ID
+    let mock_wine = tmp.path().join("sika-src");
+    fs::create_dir_all(mock_wine.join("bin")).unwrap();
+    fs::create_dir_all(mock_wine.join("lib/wine/x86_64-unix")).unwrap();
+    fs::write(mock_wine.join("bin/wine"), b"wine").unwrap();
+    fs::write(mock_wine.join("bin/wineserver"), b"srv").unwrap();
+    fs::write(
+        mock_wine.join("lib/wine/x86_64-unix/winemac.so"),
+        b"macdrv_functions macdrv_view_create_metal_view macdrv_view_get_metal_layer macdrv_view_release_metal_view",
+    )
+    .unwrap();
+    assert!(
+        photon_cmd(&home)
+            .args(["engine", "register", "wine", "--id", "sikarugir-10.0_8", "--path"])
+            .arg(&mock_wine)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let mock_dxmt = tmp.path().join("dxmt-src");
+    fs::create_dir_all(mock_dxmt.join("x86_64-unix")).unwrap();
+    fs::create_dir_all(mock_dxmt.join("x86_64-windows")).unwrap();
+    fs::write(mock_dxmt.join("x86_64-unix/winemetal.so"), b"so").unwrap();
+    fs::write(mock_dxmt.join("x86_64-windows/d3d11.dll"), b"dll").unwrap();
+    assert!(
+        photon_cmd(&home)
+            .args(["engine", "register", "dxmt", "--id", "v0.81", "--path"])
+            .arg(&mock_dxmt)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let dry = photon_cmd(&home)
+        .args(["run", "unigine-heaven", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "stderr: {}", String::from_utf8_lossy(&dry.stderr));
+    let dry_txt = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_txt.contains("Heaven.exe"));
+    assert!(dry_txt.contains("DXMT_METAL_SHADER_CACHE_PATH="));
+}
+
+#[test]
+fn loopback_community_recipes_http_sync_apply_and_tamper_rejection() {
+    let repo_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("recipes");
+    let index_bytes = fs::read(repo_dir.join("index.toml")).unwrap();
+    let heaven_bytes = fs::read(repo_dir.join("benchmarks/unigine-heaven.toml")).unwrap();
+    let super_bytes = fs::read(repo_dir.join("benchmarks/unigine-superposition.toml")).unwrap();
+
+    let tamper = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let tamper_c = Arc::clone(&tamper);
+    let stop_c = Arc::clone(&stop);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let handle = thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            let stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut reader = BufReader::new(match stream.try_clone() {
+                Ok(c) => c,
+                Err(_) => continue,
+            });
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                    break;
+                }
+            }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+            let payload: Vec<u8> = match path {
+                "/index.toml" => index_bytes.clone(),
+                "/benchmarks/unigine-heaven.toml" => heaven_bytes.clone(),
+                "/benchmarks/unigine-superposition.toml" => {
+                    if tamper_c.load(Ordering::Relaxed) {
+                        b"tampered-content".to_vec()
+                    } else {
+                        super_bytes.clone()
+                    }
+                }
+                _ => {
+                    let mut w = stream;
+                    let _ = w.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
+            };
+            let mut w = stream;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = w.write_all(hdr.as_bytes());
+            let _ = w.write_all(&payload);
+            let _ = w.flush();
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("photon-home");
+
+    // 1. sync + apply unigine-heaven succeeds
+    let sync = photon_cmd(&home)
+        .args(["recipe", "sync", "--source", &base_url, "--no-proxy"])
+        .output()
+        .unwrap();
+    assert!(sync.status.success(), "stderr: {}", String::from_utf8_lossy(&sync.stderr));
+
+    let apply_ok = photon_cmd(&home)
+        .args(["recipe", "apply", "unigine-heaven", "--game-dir"])
+        .arg(tmp.path().join("heaven"))
+        .args(["--no-proxy"])
+        .output()
+        .unwrap();
+    assert!(apply_ok.status.success(), "stderr: {}", String::from_utf8_lossy(&apply_ok.stderr));
+    assert!(home.join("config/recipes/unigine-heaven.toml").is_file());
+
+    // 2. tampered template fails with checksum mismatch and writes no local file
+    tamper.store(true, Ordering::Relaxed);
+    let apply_bad = photon_cmd(&home)
+        .args(["recipe", "apply", "unigine-superposition", "--game-dir"])
+        .arg(tmp.path().join("super"))
+        .args(["--no-proxy"])
+        .output()
+        .unwrap();
+    assert!(!apply_bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&apply_bad.stderr)
+            .to_ascii_lowercase()
+            .contains("checksum mismatch")
+    );
+    assert!(!home.join("config/recipes/unigine-superposition.toml").exists());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

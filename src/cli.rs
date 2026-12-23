@@ -4,6 +4,10 @@ use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 
 use crate::backend::resolve_backend;
 use crate::cache::{CacheCleanOptions, clean_cache};
+use crate::community::{
+    DEFAULT_RECIPES_SOURCE, apply_recipe, list_local_recipes, load_cached_index,
+    resolve_recipe_path, search_index, sync_index, validate_recipes_repo,
+};
 use crate::doctor::run_doctor;
 use crate::engine::catalog::list_catalog;
 use crate::engine::download::{DEFAULT_WORKERS, install_engine};
@@ -107,6 +111,31 @@ pub enum RecipeCommands {
         /// Path to game.toml file
         path: PathBuf,
     },
+    /// List locally applied recipes in config/recipes/
+    List,
+    /// Sync the community recipe index into cache/community/
+    Sync {
+        #[arg(long, default_value = DEFAULT_RECIPES_SOURCE)]
+        source: String,
+        #[arg(long)]
+        no_proxy: bool,
+    },
+    /// Search the cached community recipe index
+    Search { query: Option<String> },
+    /// Download, verify SHA256, and bind a community recipe template to a local game directory
+    Apply {
+        id: String,
+        #[arg(long)]
+        game_dir: PathBuf,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        no_proxy: bool,
+    },
+    /// Validate an entire static recipes repository directory
+    ValidateAll { dir: PathBuf },
 }
 
 #[derive(Debug, Subcommand)]
@@ -297,6 +326,106 @@ pub fn run() -> Result<()> {
             );
             Ok(())
         }
+        Commands::Recipe {
+            command: RecipeCommands::List,
+        } => {
+            let paths = PhotonPaths::resolve()?;
+            let recipes = list_local_recipes(&paths)?;
+            if recipes.is_empty() {
+                println!("no local recipes found in {}", paths.recipes_dir().display());
+                return Ok(());
+            }
+            for (path, recipe) in recipes {
+                println!(
+                    "{}  wine={}  backend={:?}{}  arch={:?}  {}",
+                    recipe.game.id,
+                    recipe.engine.wine,
+                    recipe.graphics.backend,
+                    recipe
+                        .graphics
+                        .version
+                        .as_deref()
+                        .map(|v| format!("({v})"))
+                        .unwrap_or_default(),
+                    recipe.prefix.arch,
+                    path.display(),
+                );
+            }
+            Ok(())
+        }
+        Commands::Recipe {
+            command: RecipeCommands::Sync { source, no_proxy },
+        } => {
+            let paths = PhotonPaths::resolve()?;
+            let index = sync_index(&paths, &source, !no_proxy)?;
+            println!(
+                "synced community recipe index: {} entries from {source}",
+                index.entries.len()
+            );
+            Ok(())
+        }
+        Commands::Recipe {
+            command: RecipeCommands::Search { query },
+        } => {
+            let paths = PhotonPaths::resolve()?;
+            let (_, index) = load_cached_index(&paths)?;
+            let hits = search_index(&index, query.as_deref());
+            if hits.is_empty() {
+                println!("no matching recipes");
+                return Ok(());
+            }
+            for entry in hits {
+                println!(
+                    "{}  [{}]  {}  wine={}  backend={:?}  arch={:?}  tags={}",
+                    entry.id,
+                    entry.category.as_str(),
+                    entry.name,
+                    entry.wine,
+                    entry.backend,
+                    entry.arch,
+                    entry.tags.join(","),
+                );
+            }
+            Ok(())
+        }
+        Commands::Recipe {
+            command:
+                RecipeCommands::Apply {
+                    id,
+                    game_dir,
+                    source,
+                    force,
+                    no_proxy,
+                },
+        } => {
+            let paths = PhotonPaths::resolve()?;
+            let res = apply_recipe(
+                &paths,
+                &id,
+                &game_dir,
+                source.as_deref(),
+                force,
+                !no_proxy,
+            )?;
+            println!(
+                "applied recipe: {} -> {} (sha256={})",
+                res.id,
+                res.output_path.display(),
+                res.sha256
+            );
+            Ok(())
+        }
+        Commands::Recipe {
+            command: RecipeCommands::ValidateAll { dir },
+        } => {
+            let report = validate_recipes_repo(&dir)?;
+            println!(
+                "validated {} recipes: {}",
+                report.entry_count,
+                report.validated_ids.join(", ")
+            );
+            Ok(())
+        }
         Commands::Engine {
             command: EngineCommands::Register { kind, id, path },
         } => {
@@ -484,7 +613,8 @@ pub fn run() -> Result<()> {
         }
         Commands::Init { recipe, skip_deps } => {
             let paths = PhotonPaths::resolve()?;
-            let parsed = Recipe::from_file(&recipe)?;
+            let resolved = resolve_recipe_path(&paths, &recipe)?;
+            let parsed = Recipe::from_file(&resolved)?;
             let summary = init_recipe_prefix_with_deps(&paths, &parsed, skip_deps)?;
             println!(
                 "initialized prefix: game={} wine={} backend={} overlay={} base={} pfx={}",
@@ -508,7 +638,8 @@ pub fn run() -> Result<()> {
             extra_args,
         } => {
             let paths = PhotonPaths::resolve()?;
-            let parsed = Recipe::from_file(&recipe)?;
+            let resolved = resolve_recipe_path(&paths, &recipe)?;
+            let parsed = Recipe::from_file(&resolved)?;
             let hud_override = if hud {
                 Some(true)
             } else if no_hud {
@@ -1011,5 +1142,26 @@ mod tests {
             details: "interrupted".to_string(),
         };
         assert_eq!(err_130.exit_code(), 130);
+    }
+
+    #[test]
+    fn clap_parses_community_recipe_subcommands() {
+        assert!(Cli::try_parse_from(["photon", "recipe", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["photon", "recipe", "sync", "--no-proxy"]).is_ok());
+        assert!(Cli::try_parse_from(["photon", "recipe", "search", "heaven"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "photon",
+                "recipe",
+                "apply",
+                "unigine-heaven",
+                "--game-dir",
+                "/tmp/heaven",
+                "--force",
+                "--no-proxy",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["photon", "recipe", "validate-all", "./recipes"]).is_ok());
     }
 }
