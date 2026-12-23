@@ -1,0 +1,456 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::Duration;
+
+use tracing::warn;
+
+use crate::engine::overlay::OverlayRuntime;
+use crate::error::{PhotonError, Result};
+use crate::paths::PhotonPaths;
+use crate::prefix::registry::read_reg_value;
+use crate::prefix::{
+    HEADLESS_DLL_OVERRIDES, isolated_wine_env, isolated_wine_env_remove, run_wine_with_timeout,
+};
+use crate::recipe::{dll_override_to_registry_value, parse_dll_override_pairs};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppDefaultEntry {
+    pub exe: String,
+    pub dll: String,
+    pub reg_mode: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppDefaultsSyncResult {
+    pub managed_app_defaults: BTreeMap<String, Vec<String>>,
+    pub managed_global_dll_overrides: Vec<String>,
+}
+
+pub fn normalize_dll_name(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.strip_suffix(".dll").unwrap_or(&lower).to_string()
+}
+
+fn unquote_reg_sz(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        inner.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn expand_app_defaults(overrides: &BTreeMap<String, String>) -> Result<Vec<AppDefaultEntry>> {
+    // Deduplicate case-insensitively on (exe, dll) with deterministic sorting.
+    let mut map: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+    for (exe, spec) in overrides {
+        for (dll, reg_mode) in parse_dll_override_pairs(spec)? {
+            let norm_dll = normalize_dll_name(&dll);
+            map.insert(
+                (exe.to_ascii_lowercase(), norm_dll),
+                (exe.clone(), reg_mode),
+            );
+        }
+    }
+
+    Ok(map
+        .into_iter()
+        .map(|((_, dll), (exe, reg_mode))| AppDefaultEntry { exe, dll, reg_mode })
+        .collect())
+}
+
+pub fn user_reg_has_appdefault(
+    prefix_dir: &Path,
+    exe: &str,
+    dll: &str,
+    expected_mode: &str,
+) -> Result<bool> {
+    let section = format!(r"Software\Wine\AppDefaults\{exe}\DllOverrides");
+    let val = read_reg_value(prefix_dir, &section, &normalize_dll_name(dll))?;
+    Ok(val.is_some_and(|raw| unquote_reg_sz(&raw).eq_ignore_ascii_case(expected_mode.trim())))
+}
+
+pub fn user_reg_has_global_dll_override(
+    prefix_dir: &Path,
+    dll: &str,
+    expected_mode: &str,
+) -> Result<bool> {
+    let val = read_reg_value(
+        prefix_dir,
+        r"Software\Wine\DllOverrides",
+        &normalize_dll_name(dll),
+    )?;
+    Ok(val.is_some_and(|raw| unquote_reg_sz(&raw).eq_ignore_ascii_case(expected_mode.trim())))
+}
+
+pub fn stale_app_default_keys(
+    previously_managed: &BTreeMap<String, Vec<String>>,
+    desired: &[AppDefaultEntry],
+) -> Vec<(String, String)> {
+    let desired_set: BTreeSet<(String, String)> = desired
+        .iter()
+        .map(|e| (e.exe.to_ascii_lowercase(), e.dll.to_ascii_lowercase()))
+        .collect();
+
+    let mut stale = Vec::new();
+    for (exe, dlls) in previously_managed {
+        for dll in dlls {
+            let key = (exe.to_ascii_lowercase(), normalize_dll_name(dll));
+            if !desired_set.contains(&key) {
+                stale.push((exe.clone(), normalize_dll_name(dll)));
+            }
+        }
+    }
+    stale
+}
+
+pub fn sync_app_defaults(
+    overlay: &OverlayRuntime,
+    prefix_dir: &Path,
+    paths: &PhotonPaths,
+    desired_map: &BTreeMap<String, String>,
+    previously_managed: &BTreeMap<String, Vec<String>>,
+    backend_dll_overrides: &[(&'static str, &'static str)],
+    previously_managed_global: &[String],
+) -> Result<AppDefaultsSyncResult> {
+    let desired = expand_app_defaults(desired_map)?;
+    let stale = stale_app_default_keys(previously_managed, &desired);
+
+    // For any DLL that is BOTH in backend.dll_overrides() AND overridden by at least one
+    // AppDefaults entry, write the backend default into HKCU\Software\Wine\DllOverrides
+    // so non-overridden executables (like the game itself) still use the backend when
+    // runner omits that DLL from the higher-precedence WINEDLLOVERRIDES env var.
+    let overridden_dlls: BTreeSet<String> = desired.iter().map(|e| e.dll.clone()).collect();
+    let mut desired_global: BTreeMap<String, String> = BTreeMap::new();
+    for (dll, mode) in backend_dll_overrides {
+        let norm = normalize_dll_name(dll);
+        if overridden_dlls.contains(&norm) {
+            let reg_mode = dll_override_to_registry_value(mode)?;
+            desired_global.insert(norm, reg_mode.to_string());
+        }
+    }
+
+    let stale_global: Vec<String> = previously_managed_global
+        .iter()
+        .map(|d| normalize_dll_name(d))
+        .filter(|d| !desired_global.contains_key(d))
+        .collect();
+
+    let envs = isolated_wine_env(paths, prefix_dir, HEADLESS_DLL_OVERRIDES);
+    let env_remove = isolated_wine_env_remove();
+    let mut mutated = false;
+
+    for (exe, dll) in &stale {
+        let key_path = format!(r"HKCU\Software\Wine\AppDefaults\{exe}\DllOverrides");
+        let res = run_wine_with_timeout(
+            &overlay.wine_bin,
+            &["reg", "delete", &key_path, "/v", dll, "/f"],
+            &overlay.wineserver_bin,
+            &envs,
+            &env_remove,
+            Duration::from_secs(30),
+        );
+        if let Err(err) = res {
+            warn!(exe = %exe, dll = %dll, error = %err, "reg delete for stale AppDefaults key returned non-zero (may already be absent)");
+        }
+        mutated = true;
+    }
+
+    for dll in &stale_global {
+        let res = run_wine_with_timeout(
+            &overlay.wine_bin,
+            &[
+                "reg",
+                "delete",
+                r"HKCU\Software\Wine\DllOverrides",
+                "/v",
+                dll,
+                "/f",
+            ],
+            &overlay.wineserver_bin,
+            &envs,
+            &env_remove,
+            Duration::from_secs(30),
+        );
+        if let Err(err) = res {
+            warn!(dll = %dll, error = %err, "reg delete for stale global DllOverrides key returned non-zero (may already be absent)");
+        }
+        mutated = true;
+    }
+
+    for (dll, reg_mode) in &desired_global {
+        if user_reg_has_global_dll_override(prefix_dir, dll, reg_mode)? {
+            continue;
+        }
+        run_wine_with_timeout(
+            &overlay.wine_bin,
+            &[
+                "reg",
+                "add",
+                r"HKCU\Software\Wine\DllOverrides",
+                "/v",
+                dll,
+                "/t",
+                "REG_SZ",
+                "/d",
+                reg_mode,
+                "/f",
+            ],
+            &overlay.wineserver_bin,
+            &envs,
+            &env_remove,
+            Duration::from_secs(30),
+        )?;
+        mutated = true;
+    }
+
+    for entry in &desired {
+        if user_reg_has_appdefault(prefix_dir, &entry.exe, &entry.dll, &entry.reg_mode)? {
+            continue;
+        }
+        let key_path = format!(r"HKCU\Software\Wine\AppDefaults\{}\DllOverrides", entry.exe);
+        run_wine_with_timeout(
+            &overlay.wine_bin,
+            &[
+                "reg",
+                "add",
+                &key_path,
+                "/v",
+                &entry.dll,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &entry.reg_mode,
+                "/f",
+            ],
+            &overlay.wineserver_bin,
+            &envs,
+            &env_remove,
+            Duration::from_secs(30),
+        )?;
+        mutated = true;
+    }
+
+    if mutated {
+        if let Err(err) = run_wine_with_timeout(
+            &overlay.wineserver_bin,
+            &["-w"],
+            &overlay.wineserver_bin,
+            &envs,
+            &env_remove,
+            Duration::from_secs(30),
+        ) {
+            warn!(error = %err, "wineserver -w failed while flushing AppDefaults registry edits");
+        }
+
+        for (dll, reg_mode) in &desired_global {
+            if !user_reg_has_global_dll_override(prefix_dir, dll, reg_mode)? {
+                return Err(PhotonError::CommandFailed {
+                    cmd: "sync_app_defaults".to_string(),
+                    details: format!(
+                        "global DllOverrides entry {dll}={reg_mode} not found in {}",
+                        prefix_dir.join("user.reg").display()
+                    ),
+                });
+            }
+        }
+        for entry in &desired {
+            if !user_reg_has_appdefault(prefix_dir, &entry.exe, &entry.dll, &entry.reg_mode)? {
+                return Err(PhotonError::CommandFailed {
+                    cmd: "sync_app_defaults".to_string(),
+                    details: format!(
+                        "AppDefaults entry {}\\{}={} not found in {}",
+                        entry.exe,
+                        entry.dll,
+                        entry.reg_mode,
+                        prefix_dir.join("user.reg").display()
+                    ),
+                });
+            }
+        }
+    }
+
+    let mut new_managed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for entry in desired {
+        new_managed.entry(entry.exe).or_default().push(entry.dll);
+    }
+    let managed_global_dll_overrides: Vec<String> = desired_global.into_keys().collect();
+    Ok(AppDefaultsSyncResult {
+        managed_app_defaults: new_managed,
+        managed_global_dll_overrides,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn expand_app_defaults_splits_commas_strips_dll_and_dedups_case_insensitively() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "Launcher.exe".to_string(),
+            "DXGI.DLL,d3d11=b; winmm=d".to_string(),
+        );
+
+        let entries = expand_app_defaults(&overrides).unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                AppDefaultEntry {
+                    exe: "Launcher.exe".to_string(),
+                    dll: "d3d11".to_string(),
+                    reg_mode: "builtin".to_string(),
+                },
+                AppDefaultEntry {
+                    exe: "Launcher.exe".to_string(),
+                    dll: "dxgi".to_string(),
+                    reg_mode: "builtin".to_string(),
+                },
+                AppDefaultEntry {
+                    exe: "Launcher.exe".to_string(),
+                    dll: "winmm".to_string(),
+                    reg_mode: "".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn user_reg_has_appdefault_checks_section_utf16_and_empty_mode() {
+        let tmp = TempDir::new().unwrap();
+        let reg = tmp.path().join("user.reg");
+
+        fs::write(
+            &reg,
+            b"[Software\\\\Wine\\\\AppDefaults\\\\Other.exe\\\\DllOverrides]\n\"d3d11\"=\"builtin\"\n",
+        )
+        .unwrap();
+        assert!(!user_reg_has_appdefault(tmp.path(), "Launcher.exe", "d3d11", "builtin").unwrap());
+
+        let text = "Windows Registry Editor Version 5.00\r\n[Software\\Wine\\AppDefaults\\Launcher.exe\\DllOverrides]\r\n\"d3d11\"=\"builtin\"\r\n\"winmm\"=\"\"\r\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in text.encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(&reg, bytes).unwrap();
+        assert!(user_reg_has_appdefault(tmp.path(), "Launcher.exe", "D3D11.dll", "builtin").unwrap());
+        assert!(user_reg_has_appdefault(tmp.path(), "launcher.exe", "winmm", "").unwrap());
+        assert!(!user_reg_has_appdefault(tmp.path(), "Launcher.exe", "d3d11", "native").unwrap());
+    }
+
+    #[test]
+    fn stale_app_default_keys_computes_removed_entries() {
+        let mut prev = BTreeMap::new();
+        prev.insert(
+            "Launcher.exe".to_string(),
+            vec!["d3d11".to_string(), "dxgi".to_string()],
+        );
+        prev.insert("Old.exe".to_string(), vec!["d3d9".to_string()]);
+
+        let desired = vec![AppDefaultEntry {
+            exe: "Launcher.exe".to_string(),
+            dll: "d3d11".to_string(),
+            reg_mode: "builtin".to_string(),
+        }];
+
+        let stale = stale_app_default_keys(&prev, &desired);
+        assert_eq!(
+            stale,
+            vec![
+                ("Launcher.exe".to_string(), "dxgi".to_string()),
+                ("Old.exe".to_string(), "d3d9".to_string()),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_app_defaults_writes_global_backend_defaults_and_deletes_stale() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(tmp.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+        let pfx = tmp.path().join("pfx");
+        fs::create_dir_all(&pfx).unwrap();
+
+        let cmd_log = tmp.path().join("reg_cmds.log");
+        let fake_wine = tmp.path().join("fake_wine.sh");
+        let fake_srv = tmp.path().join("fake_srv.sh");
+
+        // Mock wine script that logs every `reg` invocation and writes each added key individually.
+        fs::write(
+            &fake_wine,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\n\
+                 if [ \"$2\" = \"add\" ]; then\n\
+                   case \"$3\" in\n\
+                     *AppDefaults*) printf '[Software\\\\\\\\Wine\\\\\\\\AppDefaults\\\\\\\\Launcher.exe\\\\\\\\DllOverrides]\\n\"%s\"=\"%s\"\\n' \"$5\" \"$9\" >> \"$WINEPREFIX/user.reg\" ;;\n\
+                     *) printf '[Software\\\\\\\\Wine\\\\\\\\DllOverrides]\\n\"%s\"=\"%s\"\\n' \"$5\" \"$9\" >> \"$WINEPREFIX/user.reg\" ;;\n\
+                   esac\n\
+                 fi\n",
+                cmd_log.display()
+            ),
+        )
+        .unwrap();
+        fs::write(&fake_srv, "#!/bin/sh\nexit 0\n").unwrap();
+        for s in [&fake_wine, &fake_srv] {
+            let mut perms = fs::metadata(s).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(s, perms).unwrap();
+        }
+
+        let overlay = OverlayRuntime {
+            overlay_dir: tmp.path().to_path_buf(),
+            wine_root: tmp.path().to_path_buf(),
+            wine_bin: fake_wine,
+            wineserver_bin: fake_srv,
+        };
+
+        let mut desired = BTreeMap::new();
+        desired.insert("Launcher.exe".to_string(), "d3d11=b".to_string());
+        let mut prev = BTreeMap::new();
+        prev.insert("Old.exe".to_string(), vec!["dxgi".to_string()]);
+        let prev_global = vec!["dxgi".to_string()];
+
+        let result = sync_app_defaults(
+            &overlay,
+            &pfx,
+            &paths,
+            &desired,
+            &prev,
+            &[("d3d11", "n,b"), ("dxgi", "n,b")],
+            &prev_global,
+        )
+        .expect("sync should succeed");
+
+        assert_eq!(result.managed_global_dll_overrides, vec!["d3d11".to_string()]);
+        assert_eq!(
+            result.managed_app_defaults.get("Launcher.exe"),
+            Some(&vec!["d3d11".to_string()])
+        );
+        let log_txt = fs::read_to_string(&cmd_log).unwrap();
+        assert!(log_txt.contains("reg delete HKCU\\Software\\Wine\\AppDefaults\\Old.exe\\DllOverrides /v dxgi /f"));
+        assert!(log_txt.contains("reg delete HKCU\\Software\\Wine\\DllOverrides /v dxgi /f"));
+        assert!(log_txt.contains("reg add HKCU\\Software\\Wine\\DllOverrides /v d3d11 /t REG_SZ /d native,builtin /f"));
+        assert!(log_txt.contains("reg add HKCU\\Software\\Wine\\AppDefaults\\Launcher.exe\\DllOverrides /v d3d11 /t REG_SZ /d builtin /f"));
+
+        // Second identical run must be a pure idempotent skip (zero new reg commands)
+        let len_before = fs::read_to_string(&cmd_log).unwrap().len();
+        let second = sync_app_defaults(
+            &overlay,
+            &pfx,
+            &paths,
+            &desired,
+            &result.managed_app_defaults,
+            &[("d3d11", "n,b"), ("dxgi", "n,b")],
+            &result.managed_global_dll_overrides,
+        )
+        .expect("idempotent sync");
+        assert_eq!(second, result);
+        assert_eq!(fs::read_to_string(&cmd_log).unwrap().len(), len_before);
+    }
+}

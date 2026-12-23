@@ -101,6 +101,7 @@ mod tests {
             root: ".".to_string(),
             supports_64bit: true,
             supports_32bit: true,
+            sha256: None,
         };
         write_toml_file(&dxmt_dir.join(crate::engine::ENGINE_MANIFEST), &dxmt_meta).unwrap();
 

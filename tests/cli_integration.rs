@@ -1,0 +1,753 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{Shutdown, TcpListener};
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+
+use photon::engine::download::{DownloadConfig, compute_file_sha256, download_file};
+use tempfile::TempDir;
+
+fn photon_cmd(photon_home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_photon"));
+    cmd.env("PHOTON_HOME", photon_home);
+    cmd
+}
+
+fn build_mock_dxmt_tar_gz(tmp: &Path, payload_len: usize) -> (std::path::PathBuf, String) {
+    let pkg_root = tmp.join("dxmt-pkg/dxmt-mock");
+    fs::create_dir_all(pkg_root.join("x86_64-unix")).unwrap();
+    fs::create_dir_all(pkg_root.join("x86_64-windows")).unwrap();
+
+    // Deterministic incompressible-ish payload so tar.gz stays large enough for multi-chunk tests.
+    let mut data = Vec::with_capacity(payload_len);
+    let mut state: u32 = 0x1234_5678;
+    for _ in 0..payload_len {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        data.push((state >> 24) as u8);
+    }
+
+    fs::write(pkg_root.join("x86_64-unix/winemetal.so"), b"mock-so").unwrap();
+    fs::write(pkg_root.join("x86_64-windows/d3d11.dll"), &data).unwrap();
+
+    let archive = tmp.join("dxmt-mock.tar.gz");
+    let status = Command::new("/usr/bin/tar")
+        .args(["-czf"])
+        .arg(&archive)
+        .args(["-C"])
+        .arg(tmp.join("dxmt-pkg"))
+        .arg("dxmt-mock")
+        .status()
+        .expect("run /usr/bin/tar");
+    assert!(status.success(), "tar -czf failed: {status}");
+
+    let sha256 = compute_file_sha256(&archive).expect("compute archive sha256");
+    (archive, sha256)
+}
+
+fn parse_range_header(headers: &[String], total: usize) -> Option<(usize, usize)> {
+    let val = headers.iter().find_map(|h| {
+        let (k, v) = h.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case("range") {
+            Some(v.trim())
+        } else {
+            None
+        }
+    })?;
+    let spec = val.strip_prefix("bytes=")?;
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start = start_s.parse::<usize>().ok()?;
+    let end = if end_s.is_empty() {
+        total.saturating_sub(1)
+    } else {
+        end_s.parse::<usize>().ok()?.min(total.saturating_sub(1))
+    };
+    if start <= end && start < total {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ServerMode {
+    RangeOk,
+    RangeWithSingleDropOnChunk0,
+    NoRange200Only,
+    Redirect302ToFile,
+}
+
+fn spawn_http_server(
+    body: Vec<u8>,
+    mode: ServerMode,
+) -> (
+    String,
+    Arc<AtomicUsize>,
+    Arc<AtomicBool>,
+    thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let addr = listener.local_addr().expect("local_addr");
+    let base_url = format!("http://{addr}");
+
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let dropped_once = Arc::new(AtomicBool::new(false));
+
+    let req_c = Arc::clone(&req_count);
+    let stop_c = Arc::clone(&stop);
+    let drop_c = Arc::clone(&dropped_once);
+
+    let handle = thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            let stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut reader = BufReader::new(match stream.try_clone() {
+                Ok(c) => c,
+                Err(_) => continue,
+            });
+
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut headers = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                headers.push(trimmed.to_string());
+            }
+
+            req_c.fetch_add(1, Ordering::Relaxed);
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("GET");
+            let path = parts.next().unwrap_or("/");
+            let mut writer = stream;
+
+            if matches!(mode, ServerMode::Redirect302ToFile) && path == "/redirect.tar.gz" {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{addr}/actual.tar.gz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = writer.write_all(resp.as_bytes());
+                let _ = writer.flush();
+                continue;
+            }
+
+            let total = body.len();
+            if method == "HEAD" {
+                let accept = if matches!(mode, ServerMode::NoRange200Only) {
+                    "none"
+                } else {
+                    "bytes"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: {accept}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = writer.write_all(resp.as_bytes());
+                let _ = writer.flush();
+                continue;
+            }
+
+            if !matches!(mode, ServerMode::NoRange200Only)
+                && let Some((start, end)) = parse_range_header(&headers, total)
+            {
+                let slice = &body[start..=end];
+                let resp_hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                let _ = writer.write_all(resp_hdr.as_bytes());
+
+                if matches!(mode, ServerMode::RangeWithSingleDropOnChunk0)
+                    && start == 0
+                    && slice.len() > 2048
+                    && !drop_c.swap(true, Ordering::SeqCst)
+                {
+                    let half = slice.len() / 2;
+                    let _ = writer.write_all(&slice[..half]);
+                    let _ = writer.flush();
+                    let _ = writer.shutdown(Shutdown::Both);
+                    continue;
+                }
+
+                let _ = writer.write_all(slice);
+                let _ = writer.flush();
+                continue;
+            }
+
+            let resp_hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = writer.write_all(resp_hdr.as_bytes());
+            let _ = writer.write_all(&body);
+            let _ = writer.flush();
+        }
+    });
+
+    (base_url, req_count, stop, handle)
+}
+
+#[test]
+fn cli_full_lifecycle_without_network() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("photon-home");
+
+    // 1. paths --json
+    let out = photon_cmd(&home).args(["paths", "--json"]).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"mode\": \"photon_home\""));
+
+    // 2. doctor
+    let out = photon_cmd(&home).arg("doctor").output().unwrap();
+    assert!(out.status.success(), "doctor stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("host:"));
+    assert!(stdout.contains("apfs_cow:"));
+
+    // 3. recipe validate: valid, protected env rejection, invalid exe override
+    let valid_recipe = tmp.path().join("valid.toml");
+    fs::write(
+        &valid_recipe,
+        r#"
+schema_version = 1
+[game]
+id = "demo"
+exe = "demo.exe"
+args = ["-default"]
+[engine]
+wine = "mock-wine"
+sync = "auto"
+[graphics]
+backend = "builtin"
+hud = false
+[process_overrides.args]
+"steamwebhelper.exe" = ["-no-cef-sandbox", "-cef-disable-gpu"]
+"#,
+    )
+    .unwrap();
+    assert!(
+        photon_cmd(&home)
+            .args(["recipe", "validate"])
+            .arg(&valid_recipe)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let bad_env = tmp.path().join("bad_env.toml");
+    fs::write(
+        &bad_env,
+        r#"
+schema_version = 1
+[game]
+id = "demo"
+exe = "demo.exe"
+[engine]
+wine = "mock-wine"
+[graphics]
+backend = "builtin"
+[env]
+WINEPREFIX = "/tmp/nope"
+"#,
+    )
+    .unwrap();
+    assert!(
+        !photon_cmd(&home)
+            .args(["recipe", "validate"])
+            .arg(&bad_env)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let bad_override = tmp.path().join("bad_override.toml");
+    fs::write(
+        &bad_override,
+        r#"
+schema_version = 1
+[game]
+id = "demo"
+exe = "demo.exe"
+[engine]
+wine = "mock-wine"
+[graphics]
+backend = "builtin"
+[process_overrides.dll_overrides]
+"bad/path.exe" = "d3d11=b"
+"#,
+    )
+    .unwrap();
+    assert!(
+        !photon_cmd(&home)
+            .args(["recipe", "validate"])
+            .arg(&bad_override)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // 4. engine available
+    let out = photon_cmd(&home)
+        .args(["engine", "available"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("sikarugir-10.0_8"));
+    assert!(stdout.contains("wine-staging-11.23"));
+    assert!(stdout.contains("v0.81"));
+
+    // 5. engine register -> list -> inspect
+    let mock_wine = tmp.path().join("mock-wine-src");
+    fs::create_dir_all(mock_wine.join("bin")).unwrap();
+    fs::write(mock_wine.join("bin/wine"), b"wine").unwrap();
+    fs::write(mock_wine.join("bin/wineserver"), b"srv").unwrap();
+
+    assert!(
+        photon_cmd(&home)
+            .args(["engine", "register", "wine", "--id", "mock-wine", "--path"])
+            .arg(&mock_wine)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let list_out = photon_cmd(&home).args(["engine", "list"]).output().unwrap();
+    assert!(list_out.status.success());
+    assert!(String::from_utf8_lossy(&list_out.stdout).contains("mock-wine"));
+
+    let inspect_out = photon_cmd(&home)
+        .args(["engine", "inspect", "wine", "mock-wine"])
+        .output()
+        .unwrap();
+    assert!(inspect_out.status.success());
+    assert!(String::from_utf8_lossy(&inspect_out.stdout).contains("id:       mock-wine"));
+
+    // 6. run --dry-run with --override-exe & process_overrides.args
+    let dry = photon_cmd(&home)
+        .args(["run"])
+        .arg(&valid_recipe)
+        .args(["--dry-run", "--override-exe", r"C:\Steam\steamwebhelper.exe"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success());
+    let dry_txt = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_txt.contains("-no-cef-sandbox"));
+    assert!(dry_txt.contains("-cef-disable-gpu"));
+    assert!(!dry_txt.contains("-default"));
+
+    // 7. Create mock prefix referencing mock-wine, test snapshots, test engine rm protection
+    let game_dir = home.join("data/prefixes/demo");
+    fs::create_dir_all(game_dir.join("pfx")).unwrap();
+    fs::write(game_dir.join("pfx/save.dat"), b"v1").unwrap();
+    fs::write(
+        game_dir.join("prefix.toml"),
+        "game_id = \"demo\"\nwine_id = \"mock-wine\"\nbackend = \"builtin\"\narch = \"win64\"\nheadless_safe = true\n",
+    )
+    .unwrap();
+
+    assert!(
+        photon_cmd(&home)
+            .args(["prefix", "snapshot", "create", "demo", "--name", "s1"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let snaps_list = photon_cmd(&home)
+        .args(["prefix", "snapshot", "list", "demo"])
+        .output()
+        .unwrap();
+    assert!(snaps_list.status.success());
+    assert!(String::from_utf8_lossy(&snaps_list.stdout).contains("s1"));
+    fs::write(game_dir.join("pfx/save.dat"), b"v2").unwrap();
+    assert!(
+        photon_cmd(&home)
+            .args(["prefix", "snapshot", "restore", "demo", "s1"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(game_dir.join("pfx/save.dat")).unwrap(), b"v1");
+    assert!(
+        photon_cmd(&home)
+            .args(["prefix", "snapshot", "rm", "demo", "s1"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // engine rm refused while in use
+    let rm_refused = photon_cmd(&home)
+        .args(["engine", "rm", "wine", "mock-wine"])
+        .output()
+        .unwrap();
+    assert!(!rm_refused.status.success());
+    assert!(String::from_utf8_lossy(&rm_refused.stderr).contains("in use"));
+
+    // engine rm --force succeeds and removes engine + referencing overlay
+    let overlay_dir = home.join("data/runtimes/mock-wine__builtin");
+    fs::create_dir_all(&overlay_dir).unwrap();
+    assert!(
+        photon_cmd(&home)
+            .args(["engine", "rm", "wine", "mock-wine", "--force"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!home.join("data/engines/wine/mock-wine").exists());
+    assert!(!overlay_dir.exists());
+
+    // DXMT engine rm refused while in use
+    let dxmt_src = tmp.path().join("mock-dxmt-src");
+    fs::create_dir_all(dxmt_src.join("x86_64-unix")).unwrap();
+    fs::create_dir_all(dxmt_src.join("x86_64-windows")).unwrap();
+    fs::write(dxmt_src.join("x86_64-unix/winemetal.so"), b"so").unwrap();
+    fs::write(dxmt_src.join("x86_64-windows/d3d11.dll"), b"dll").unwrap();
+    assert!(
+        photon_cmd(&home)
+            .args(["engine", "register", "dxmt", "--id", "v0.99", "--path"])
+            .arg(&dxmt_src)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    fs::write(
+        game_dir.join("prefix.toml"),
+        "game_id = \"demo\"\nwine_id = \"mock-wine\"\nbackend = \"dxmt\"\nbackend_version = \"v0.99\"\narch = \"win64\"\nheadless_safe = true\n",
+    )
+    .unwrap();
+    let dxmt_refused = photon_cmd(&home)
+        .args(["engine", "rm", "dxmt", "v0.99"])
+        .output()
+        .unwrap();
+    assert!(!dxmt_refused.status.success());
+    assert!(String::from_utf8_lossy(&dxmt_refused.stderr).contains("in use"));
+    assert!(home.join("data/engines/dxmt/v0.99").is_dir());
+
+    // 8. cache clean --logs --dxmt
+    fs::create_dir_all(home.join("cache/logs")).unwrap();
+    fs::create_dir_all(home.join("cache/dxmt-cache")).unwrap();
+    fs::write(home.join("cache/logs/a.log"), b"logdata").unwrap();
+    fs::write(home.join("cache/dxmt-cache/b.bin"), b"cachedata").unwrap();
+    let clean = photon_cmd(&home)
+        .args(["cache", "clean", "--logs", "--dxmt"])
+        .output()
+        .unwrap();
+    assert!(clean.status.success());
+    assert!(String::from_utf8_lossy(&clean.stdout).contains("removed=2"));
+    assert!(!home.join("cache/logs/a.log").exists());
+    assert!(!home.join("cache/dxmt-cache/b.bin").exists());
+}
+
+#[test]
+fn loopback_chunked_download_resume_and_cache_reuse() {
+    let tmp = TempDir::new().unwrap();
+    let (archive, sha256) = build_mock_dxmt_tar_gz(tmp.path(), 64 * 1024);
+    let body = fs::read(&archive).unwrap();
+    assert!(body.len() > 40 * 1024, "archive should span 3+ 16 KiB chunks");
+
+    // 1. Multi-chunk parallel download with mid-stream disconnect & byte-level resume
+    let (base_url, reqs, stop, handle) =
+        spawn_http_server(body.clone(), ServerMode::RangeWithSingleDropOnChunk0);
+    let dest = tmp.path().join("downloaded.tar.gz");
+    let mut cfg = DownloadConfig::new(format!("{base_url}/file.tar.gz"), dest.clone());
+    cfg.expected_sha256 = Some(sha256.clone());
+    cfg.expected_size = Some(body.len() as u64);
+    cfg.chunk_size = 16 * 1024;
+    cfg.workers = 3;
+    cfg.use_proxy = false;
+
+    let outcome = download_file(&cfg).expect("chunked resume download");
+    assert!(outcome.used_chunked);
+    assert!(!outcome.reused_cache);
+    assert_eq!(outcome.sha256, sha256);
+    assert_eq!(fs::read(&dest).unwrap(), body);
+    assert!(reqs.load(Ordering::Relaxed) >= 4, "expected retry request on dropped chunk");
+
+    // 2. Cached archive reuse must make ZERO HTTP requests
+    let before = reqs.load(Ordering::Relaxed);
+    let reused = download_file(&cfg).expect("cache hit");
+    assert!(reused.reused_cache);
+    assert_eq!(reused.sha256, sha256);
+    assert_eq!(reqs.load(Ordering::Relaxed), before, "cache hit must send 0 HTTP requests");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn loopback_cli_install_redirect_checksum_mismatch_and_non_range_fallback() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("photon-home");
+    let (archive, sha256) = build_mock_dxmt_tar_gz(tmp.path(), 40 * 1024);
+    let body = fs::read(&archive).unwrap();
+
+    // 1. 302 redirect -> install succeeds (even with dead HTTP_PROXY because --no-proxy is set)
+    let (redir_url, _, stop1, h1) =
+        spawn_http_server(body.clone(), ServerMode::Redirect302ToFile);
+    let install_ok = photon_cmd(&home)
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env("http_proxy", "http://127.0.0.1:1")
+        .args([
+            "engine",
+            "install",
+            "dxmt",
+            "mock-redir",
+            "--url",
+            &format!("{redir_url}/redirect.tar.gz"),
+            "--sha256",
+            &sha256,
+            "--no-proxy",
+        ])
+        .output()
+        .unwrap();
+    stop1.store(true, Ordering::Relaxed);
+    let _ = h1.join();
+    assert!(
+        install_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&install_ok.stderr)
+    );
+
+    let inspect = photon_cmd(&home)
+        .args(["engine", "inspect", "dxmt", "mock-redir"])
+        .output()
+        .unwrap();
+    assert!(inspect.status.success());
+    assert!(String::from_utf8_lossy(&inspect.stdout).contains(&sha256));
+
+    // 2. SHA256 mismatch -> fails cleanly, no engine registered, no corrupted archive kept
+    let (bad_url, _, stop2, h2) = spawn_http_server(body.clone(), ServerMode::RangeOk);
+    let bad_install = photon_cmd(&home)
+        .args([
+            "engine",
+            "install",
+            "dxmt",
+            "mock-bad",
+            "--url",
+            &format!("{bad_url}/bad.tar.gz"),
+            "--sha256",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--no-proxy",
+        ])
+        .output()
+        .unwrap();
+    stop2.store(true, Ordering::Relaxed);
+    let _ = h2.join();
+    assert!(!bad_install.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_install.stderr)
+            .to_ascii_lowercase()
+            .contains("checksum mismatch")
+    );
+    assert!(!home.join("data/engines/dxmt/mock-bad").exists());
+    assert!(!home.join("cache/downloads/bad.tar.gz").exists());
+
+    // 3. Non-Range (200 OK) fallback -> succeeds
+    let (norange_url, _, stop3, h3) = spawn_http_server(body, ServerMode::NoRange200Only);
+    let fallback_install = photon_cmd(&home)
+        .args([
+            "engine",
+            "install",
+            "dxmt",
+            "mock-norange",
+            "--url",
+            &format!("{norange_url}/norange.tar.gz"),
+            "--sha256",
+            &sha256,
+            "--no-proxy",
+        ])
+        .output()
+        .unwrap();
+    stop3.store(true, Ordering::Relaxed);
+    let _ = h3.join();
+    assert!(
+        fallback_install.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&fallback_install.stderr)
+    );
+    assert!(home.join("data/engines/dxmt/mock-norange").is_dir());
+}
+
+#[test]
+fn loopback_winetricks_deps_install_idempotency_and_rollback_hint() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("photon-home");
+
+    // Seed mock wine engine & prefix
+    let mock_wine = tmp.path().join("mock-wine-src");
+    fs::create_dir_all(mock_wine.join("bin")).unwrap();
+    fs::write(mock_wine.join("bin/wine"), b"wine").unwrap();
+    fs::write(mock_wine.join("bin/wineserver"), b"srv").unwrap();
+    assert!(
+        photon_cmd(&home)
+            .args(["engine", "register", "wine", "--id", "wt-wine", "--path"])
+            .arg(&mock_wine)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let game_dir = home.join("data/prefixes/demo");
+    fs::create_dir_all(game_dir.join("pfx")).unwrap();
+    fs::write(
+        game_dir.join("prefix.toml"),
+        "game_id = \"demo\"\nwine_id = \"wt-wine\"\nbackend = \"builtin\"\narch = \"win64\"\nheadless_safe = true\n",
+    )
+    .unwrap();
+
+    // Serve mock winetricks script over loopback HTTP
+    let script = b"#!/bin/sh\ndep=\"$3\"\nif [ \"$dep\" = \"bad_verb\" ]; then echo fail >&2; exit 3; fi\nexit 0\n".to_vec();
+    let wt_tmp = tmp.path().join("wt-src.sh");
+    fs::write(&wt_tmp, &script).unwrap();
+    let wt_sha = compute_file_sha256(&wt_tmp).unwrap();
+    let (base_url, reqs, stop, handle) = spawn_http_server(script, ServerMode::NoRange200Only);
+    let wt_url = format!("{base_url}/winetricks");
+
+    // 1. Install fake_vcrun and fake_dx with pinned --winetricks-sha256
+    let out = photon_cmd(&home)
+        .args([
+            "prefix",
+            "deps",
+            "install",
+            "demo",
+            "fake_vcrun",
+            "fake_dx",
+            "--winetricks-url",
+            &wt_url,
+            "--winetricks-sha256",
+            &wt_sha,
+            "--no-proxy",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let wt_bin = home.join("cache/tools/winetricks");
+    assert!(wt_bin.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(fs::metadata(&wt_bin).unwrap().permissions().mode() & 0o111, 0);
+    }
+
+    // pre-deps-* snapshot must exist
+    let snaps_out = photon_cmd(&home)
+        .args(["prefix", "snapshot", "list", "demo"])
+        .output()
+        .unwrap();
+    assert!(snaps_out.status.success());
+    let snaps_txt = String::from_utf8_lossy(&snaps_out.stdout);
+    assert!(snaps_txt.contains("pre-deps-"));
+    let pre_snap_id = snaps_txt
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+
+    // deps list prints both
+    let list_out = photon_cmd(&home)
+        .args(["prefix", "deps", "list", "demo"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_txt = String::from_utf8_lossy(&list_out.stdout);
+    assert!(list_txt.contains("fake_vcrun"));
+    assert!(list_txt.contains("fake_dx"));
+
+    // 2. Second run skips already-installed deps with ZERO additional HTTP requests
+    let before = reqs.load(Ordering::Relaxed);
+    let out2 = photon_cmd(&home)
+        .args([
+            "prefix",
+            "deps",
+            "install",
+            "demo",
+            "fake_vcrun",
+            "fake_dx",
+            "--winetricks-url",
+            &wt_url,
+            "--no-proxy",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    assert_eq!(reqs.load(Ordering::Relaxed), before);
+
+    // 3. Failing verb exits non-zero with rollback snapshot command hint
+    let fail_out = photon_cmd(&home)
+        .args([
+            "prefix",
+            "deps",
+            "install",
+            "demo",
+            "bad_verb",
+            "--winetricks-url",
+            &wt_url,
+            "--no-proxy",
+        ])
+        .output()
+        .unwrap();
+    assert!(!fail_out.status.success());
+    let fail_err = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(fail_err.contains("bad_verb"), "stderr: {fail_err}");
+    assert!(
+        fail_err.contains("photon prefix snapshot restore demo pre-deps-"),
+        "stderr: {fail_err}"
+    );
+
+    // Restore from pre-deps snapshot succeeds and rolls installed_deps back cleanly
+    let restore_out = photon_cmd(&home)
+        .args(["prefix", "snapshot", "restore", "demo", &pre_snap_id])
+        .output()
+        .unwrap();
+    assert!(
+        restore_out.status.success(),
+        "restore stderr: {}",
+        String::from_utf8_lossy(&restore_out.stderr)
+    );
+    let post_restore_deps = photon_cmd(&home)
+        .args(["prefix", "deps", "list", "demo"])
+        .output()
+        .unwrap();
+    assert!(post_restore_deps.status.success());
+    assert!(
+        String::from_utf8_lossy(&post_restore_deps.stdout).contains("no deps installed")
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

@@ -122,6 +122,14 @@ impl PhotonPaths {
         self.prefixes_dir().join(game_id)
     }
 
+    pub fn game_snapshots_dir(&self, game_id: &str) -> PathBuf {
+        self.game_prefix_dir(game_id).join("snapshots")
+    }
+
+    pub fn game_snapshot_dir(&self, game_id: &str, snapshot_id: &str) -> PathBuf {
+        self.game_snapshots_dir(game_id).join(snapshot_id)
+    }
+
     pub fn downloads_dir(&self) -> PathBuf {
         self.cache_dir.join("downloads")
     }
@@ -136,6 +144,14 @@ impl PhotonPaths {
 
     pub fn tmp_dir(&self) -> PathBuf {
         self.cache_dir.join("tmp")
+    }
+
+    pub fn tools_dir(&self) -> PathBuf {
+        self.cache_dir.join("tools")
+    }
+
+    pub fn winetricks_bin(&self) -> PathBuf {
+        self.tools_dir().join("winetricks")
     }
 
     pub fn ensure_dirs(&self) -> Result<()> {

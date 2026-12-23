@@ -1,3 +1,5 @@
+pub mod catalog;
+pub mod download;
 pub mod overlay;
 
 use std::collections::HashSet;
@@ -53,6 +55,8 @@ pub struct WineEngine {
     pub supports_esync: bool,
     pub supports_dxmt_metal_view: bool,
     pub supports_wow64: bool,
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 impl WineEngine {
@@ -82,6 +86,8 @@ pub struct DxmtEngine {
     pub root: String,
     pub supports_64bit: bool,
     pub supports_32bit: bool,
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 impl DxmtEngine {
@@ -555,12 +561,21 @@ fn read_wine_version(wine_root: &Path, fallback: &str) -> String {
 }
 
 pub fn register_wine(paths: &PhotonPaths, id: &str, source_path: &Path) -> Result<WineEngine> {
+    register_wine_with_sha256(paths, id, source_path, None)
+}
+
+pub(crate) fn register_wine_with_sha256(
+    paths: &PhotonPaths,
+    id: &str,
+    source_path: &Path,
+    sha256: Option<&str>,
+) -> Result<WineEngine> {
     validate_engine_id(id)?;
     paths.ensure_dirs()?;
 
     let wine_pool = paths.engines_wine_dir();
     let dst = wine_pool.join(id);
-    if dst.exists() {
+    if fs::symlink_metadata(&dst).is_ok() {
         return Err(PhotonError::EngineAlreadyExists {
             kind: "wine".to_string(),
             id: id.to_string(),
@@ -603,12 +618,13 @@ pub fn register_wine(paths: &PhotonPaths, id: &str, source_path: &Path) -> Resul
             supports_esync: caps.supports_esync,
             supports_dxmt_metal_view: caps.supports_dxmt_metal_view,
             supports_wow64: caps.supports_wow64,
+            sha256: sha256.map(str::to_string),
         };
 
         write_toml_file(&staging.join(ENGINE_MANIFEST), &engine)?;
         set_readonly_no_follow(&staging)?;
 
-        if dst.exists() {
+        if fs::symlink_metadata(&dst).is_ok() {
             return Err(PhotonError::EngineAlreadyExists {
                 kind: "wine".to_string(),
                 id: id.to_string(),
@@ -628,12 +644,21 @@ pub fn register_wine(paths: &PhotonPaths, id: &str, source_path: &Path) -> Resul
 }
 
 pub fn register_dxmt(paths: &PhotonPaths, id: &str, source_path: &Path) -> Result<DxmtEngine> {
+    register_dxmt_with_sha256(paths, id, source_path, None)
+}
+
+pub(crate) fn register_dxmt_with_sha256(
+    paths: &PhotonPaths,
+    id: &str,
+    source_path: &Path,
+    sha256: Option<&str>,
+) -> Result<DxmtEngine> {
     validate_engine_id(id)?;
     paths.ensure_dirs()?;
 
     let dxmt_pool = paths.engines_dxmt_dir();
     let dst = dxmt_pool.join(id);
-    if dst.exists() {
+    if fs::symlink_metadata(&dst).is_ok() {
         return Err(PhotonError::EngineAlreadyExists {
             kind: "dxmt".to_string(),
             id: id.to_string(),
@@ -673,12 +698,13 @@ pub fn register_dxmt(paths: &PhotonPaths, id: &str, source_path: &Path) -> Resul
             root,
             supports_64bit: true,
             supports_32bit: dir_has_file_with_ext(&dxmt_root.join("i386-windows"), "dll"),
+            sha256: sha256.map(str::to_string),
         };
 
         write_toml_file(&staging.join(ENGINE_MANIFEST), &engine)?;
         set_readonly_no_follow(&staging)?;
 
-        if dst.exists() {
+        if fs::symlink_metadata(&dst).is_ok() {
             return Err(PhotonError::EngineAlreadyExists {
                 kind: "dxmt".to_string(),
                 id: id.to_string(),
@@ -727,6 +753,163 @@ pub fn list_wine_engines(paths: &PhotonPaths) -> Result<Vec<WineEngine>> {
 
 pub fn list_dxmt_engines(paths: &PhotonPaths) -> Result<Vec<DxmtEngine>> {
     list_engines_in(&paths.engines_dxmt_dir())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineInspection {
+    pub kind: EngineKind,
+    pub id: String,
+    pub version: String,
+    pub root: String,
+    pub sha256: Option<String>,
+    pub overlays: Vec<String>,
+    pub prefixes: Vec<String>,
+}
+
+fn overlay_matches_engine(overlay_dir: &Path, name: &str, kind: EngineKind, id: &str) -> bool {
+    let marker = overlay_dir.join(overlay::OVERLAY_READY_MARKER);
+    if let Ok(content) = fs::read_to_string(&marker) {
+        let mut wine_id = None;
+        let mut backend_key = None;
+        for line in content.lines() {
+            if line == "---wine---" {
+                break;
+            }
+            if let Some(v) = line.strip_prefix("wine_id=") {
+                wine_id = Some(v.trim());
+            } else if let Some(v) = line.strip_prefix("backend_key=") {
+                backend_key = Some(v.trim());
+            }
+        }
+        if wine_id.is_some() || backend_key.is_some() {
+            return match kind {
+                EngineKind::Wine => wine_id == Some(id),
+                EngineKind::Dxmt => backend_key == Some(format!("dxmt-{id}").as_str()),
+            };
+        }
+    }
+
+    // Legacy fallback when marker lacks structured fields
+    match kind {
+        EngineKind::Wine => name.starts_with(&format!("{id}__")),
+        EngineKind::Dxmt => name.ends_with(&format!("__dxmt-{id}")),
+    }
+}
+
+fn find_referencing_overlays(paths: &PhotonPaths, kind: EngineKind, id: &str) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(paths.runtimes_dir()) else {
+        return Vec::new();
+    };
+    let mut matches: Vec<String> = entries
+        .filter_map(std::result::Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if overlay_matches_engine(&e.path(), &name, kind, id) {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    matches.sort();
+    matches
+}
+
+fn find_referencing_prefixes(paths: &PhotonPaths, kind: EngineKind, id: &str) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(paths.prefixes_dir()) else {
+        return Vec::new();
+    };
+    let mut matches = Vec::new();
+    for entry in entries.filter_map(std::result::Result::ok) {
+        let manifest = entry.path().join(crate::prefix::PREFIX_MANIFEST);
+        if !manifest.is_file() {
+            continue;
+        }
+        match read_toml_file::<crate::prefix::PrefixMetadata>(&manifest) {
+            Ok(meta) => {
+                let hit = match kind {
+                    EngineKind::Wine => meta.wine_id == id,
+                    EngineKind::Dxmt => {
+                        meta.backend == "dxmt" && meta.backend_version.as_deref() == Some(id)
+                    }
+                };
+                if hit {
+                    matches.push(meta.game_id);
+                }
+            }
+            Err(err) => {
+                warn!(path = %manifest.display(), error = %err, "skipping unreadable prefix.toml while checking engine references");
+            }
+        }
+    }
+    matches.sort();
+    matches
+}
+
+pub fn inspect_wine_engine(paths: &PhotonPaths, id: &str) -> Result<EngineInspection> {
+    let e = load_wine_engine(paths, id)?;
+    Ok(EngineInspection {
+        kind: EngineKind::Wine,
+        id: e.id.clone(),
+        version: e.version,
+        root: e.root,
+        sha256: e.sha256,
+        overlays: find_referencing_overlays(paths, EngineKind::Wine, &e.id),
+        prefixes: find_referencing_prefixes(paths, EngineKind::Wine, &e.id),
+    })
+}
+
+pub fn inspect_dxmt_engine(paths: &PhotonPaths, id: &str) -> Result<EngineInspection> {
+    let e = load_dxmt_engine(paths, id)?;
+    Ok(EngineInspection {
+        kind: EngineKind::Dxmt,
+        id: e.id.clone(),
+        version: e.version,
+        root: e.root,
+        sha256: e.sha256,
+        overlays: find_referencing_overlays(paths, EngineKind::Dxmt, &e.id),
+        prefixes: find_referencing_prefixes(paths, EngineKind::Dxmt, &e.id),
+    })
+}
+
+pub fn remove_engine(paths: &PhotonPaths, kind: EngineKind, id: &str, force: bool) -> Result<()> {
+    validate_engine_id(id)?;
+    let engine_dir = match kind {
+        EngineKind::Wine => paths.engines_wine_dir().join(id),
+        EngineKind::Dxmt => paths.engines_dxmt_dir().join(id),
+    };
+    if fs::symlink_metadata(&engine_dir).is_err() {
+        return Err(PhotonError::EngineNotFound {
+            kind: kind.as_str().to_string(),
+            id: id.to_string(),
+        });
+    }
+
+    let prefixes = find_referencing_prefixes(paths, kind, id);
+    if !prefixes.is_empty() && !force {
+        return Err(PhotonError::EngineInUse {
+            kind: kind.as_str().to_string(),
+            id: id.to_string(),
+            prefixes,
+        });
+    }
+
+    remove_dir_force(&engine_dir)?;
+    for overlay in find_referencing_overlays(paths, kind, id) {
+        let overlay_path = paths.runtimes_dir().join(overlay);
+        if fs::symlink_metadata(&overlay_path).is_ok()
+            && let Err(err) = remove_dir_force(&overlay_path)
+        {
+            warn!(path = %overlay_path.display(), error = %err, "failed removing referencing overlay");
+        }
+    }
+    if kind == EngineKind::Wine {
+        let base_dir = paths.base_prefixes_dir().join(id);
+        if fs::symlink_metadata(&base_dir).is_ok() {
+            warn!(path = %base_dir.display(), "base prefix for removed wine engine still exists and may be removed manually");
+        }
+    }
+    Ok(())
 }
 
 fn list_engines_in<T: for<'de> Deserialize<'de>>(dir: &Path) -> Result<Vec<T>> {

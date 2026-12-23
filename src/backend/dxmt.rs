@@ -2,7 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::backend::GraphicsBackend;
-use crate::engine::{DXMT_REQUIRED_MACDRV_SYMBOLS, WineEngine, strip_quarantine};
+use crate::engine::{
+    DXMT_REQUIRED_MACDRV_SYMBOLS, WineEngine, make_writable_no_follow, strip_quarantine,
+};
 use crate::error::{PhotonError, Result};
 use crate::paths::PhotonPaths;
 use crate::recipe::PrefixArch;
@@ -81,10 +83,12 @@ fn copy_matching_files_with_backup(
                 let bak_file = dst_dir.join(bak_name);
                 if !bak_file.exists() {
                     fs::copy(&dst_file, &bak_file).map_err(|source| PhotonError::Io {
-                        path: bak_file,
+                        path: bak_file.clone(),
                         source,
                     })?;
+                    let _ = make_writable_no_follow(&bak_file);
                 }
+                make_writable_no_follow(&dst_file)?;
             }
         }
 
@@ -92,6 +96,8 @@ fn copy_matching_files_with_backup(
             path: dst_file.clone(),
             source,
         })?;
+        // Ensure copied files from read-only engines/dxmt/<id>/ remain writable in overlays & prefixes.
+        make_writable_no_follow(&dst_file)?;
         strip_quarantine(&dst_file);
         copied += 1;
     }
@@ -251,6 +257,7 @@ mod tests {
             supports_esync: false,
             supports_dxmt_metal_view: supports_metal_view,
             supports_wow64: true,
+            sha256: None,
         }
     }
 

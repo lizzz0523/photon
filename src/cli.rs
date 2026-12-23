@@ -1,14 +1,28 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 
+use crate::backend::resolve_backend;
+use crate::cache::{CacheCleanOptions, clean_cache};
 use crate::doctor::run_doctor;
-use crate::engine::{list_dxmt_engines, list_wine_engines, register_dxmt, register_wine};
+use crate::engine::catalog::list_catalog;
+use crate::engine::download::{DEFAULT_WORKERS, install_engine};
+use crate::engine::overlay::ensure_runtime_overlay;
+use crate::engine::{
+    EngineKind, inspect_dxmt_engine, inspect_wine_engine, list_dxmt_engines, list_wine_engines,
+    load_wine_engine, read_toml_file, register_dxmt, register_wine, remove_engine,
+};
 use crate::error::{PhotonError, Result};
 use crate::paths::{PathMode, PhotonPaths};
-use crate::prefix::{init_recipe_prefix, remove_prefix, reset_prefix};
-use crate::recipe::Recipe;
-use crate::runner::{RunOptions, run_recipe};
+use crate::prefix::deps::{DepsOptions, install_deps};
+use crate::prefix::snapshot::{
+    create_snapshot, list_snapshots, remove_snapshot, restore_snapshot,
+};
+use crate::prefix::{
+    PREFIX_MANIFEST, PrefixMetadata, init_recipe_prefix_with_deps, remove_prefix, reset_prefix,
+};
+use crate::recipe::{GraphicsBackendKind, Recipe, validate_game_id};
+use crate::runner::{RunOptions, install_signal_handler, run_recipe};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -48,6 +62,9 @@ pub enum Commands {
     Init {
         /// Path to game.toml recipe
         recipe: PathBuf,
+        /// Skip installing [prefix].deps via winetricks
+        #[arg(long)]
+        skip_deps: bool,
     },
 
     /// Launch a game from a recipe
@@ -64,6 +81,8 @@ pub enum Commands {
         dry_run: bool,
         #[arg(long)]
         timeout: Option<u64>,
+        #[arg(long)]
+        override_exe: Option<String>,
         #[arg(last = true)]
         extra_args: Vec<String>,
     },
@@ -72,6 +91,12 @@ pub enum Commands {
     Prefix {
         #[command(subcommand)]
         command: PrefixCommands,
+    },
+
+    /// Cache management commands
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommands,
     },
 }
 
@@ -97,6 +122,62 @@ pub enum EngineCommands {
     },
     /// List registered Wine and DXMT engines
     List,
+    /// List verified catalog entries available for installation
+    Available {
+        #[arg(value_enum)]
+        kind: Option<EngineKindArg>,
+    },
+    /// Download, verify, and install a Wine or DXMT engine
+    Install {
+        #[arg(value_enum)]
+        kind: EngineKindArg,
+        id: String,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        sha256: Option<String>,
+        #[arg(long, default_value_t = DEFAULT_WORKERS)]
+        workers: usize,
+        #[arg(long)]
+        no_proxy: bool,
+    },
+    /// Inspect an installed engine and its referencing overlays/prefixes
+    Inspect {
+        #[arg(value_enum)]
+        kind: EngineKindArg,
+        id: String,
+    },
+    /// Remove an installed engine and its referencing overlays
+    Rm {
+        #[arg(value_enum)]
+        kind: EngineKindArg,
+        id: String,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CacheCommands {
+    /// Remove cached downloads, DXMT shader caches, logs, or overlays
+    #[command(group(
+        ArgGroup::new("cache_targets")
+            .required(true)
+            .multiple(true)
+            .args(["downloads", "dxmt", "logs", "overlays", "all"])
+    ))]
+    Clean {
+        #[arg(long)]
+        downloads: bool,
+        #[arg(long)]
+        dxmt: bool,
+        #[arg(long)]
+        logs: bool,
+        #[arg(long)]
+        overlays: bool,
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -111,9 +192,66 @@ pub enum PrefixCommands {
     Rm { game_id: String },
     /// Reset a game's prefix from its base prefix
     Reset { game_id: String },
+    /// Manage APFS CoW prefix snapshots
+    Snapshot {
+        #[command(subcommand)]
+        command: SnapshotCommands,
+    },
+    /// Manage automated winetricks dependencies for a prefix
+    Deps {
+        #[command(subcommand)]
+        command: DepsCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DepsCommands {
+    /// Install one or more winetricks verbs into a prefix
+    Install {
+        game_id: String,
+        #[arg(required = true)]
+        deps: Vec<String>,
+        #[arg(long)]
+        no_snapshot: bool,
+        #[arg(long)]
+        winetricks_url: Option<String>,
+        #[arg(long)]
+        winetricks_sha256: Option<String>,
+        #[arg(long)]
+        no_proxy: bool,
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+    },
+    /// List installed winetricks dependencies recorded in prefix.toml
+    List { game_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SnapshotCommands {
+    /// Create an APFS CoW snapshot of a game's prefix
+    Create {
+        game_id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// List snapshots for a game's prefix
+    List { game_id: String },
+    /// Restore a game's prefix from a snapshot
+    Restore {
+        game_id: String,
+        snapshot_id: String,
+    },
+    /// Remove a snapshot for a game's prefix
+    Rm {
+        game_id: String,
+        snapshot_id: String,
+    },
 }
 
 pub fn run() -> Result<()> {
+    let _ = install_signal_handler();
     let cli = Cli::parse();
 
     match cli.command {
@@ -217,10 +355,137 @@ pub fn run() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Init { recipe } => {
+        Commands::Engine {
+            command: EngineCommands::Available { kind },
+        } => {
+            let filter = kind.map(|k| match k {
+                EngineKindArg::Wine => EngineKind::Wine,
+                EngineKindArg::Dxmt => EngineKind::Dxmt,
+            });
+            for entry in list_catalog(filter) {
+                println!(
+                    "{}  {}  size={}  sha256={}  {}",
+                    entry.kind.as_str(),
+                    entry.id,
+                    entry.expected_size,
+                    entry.sha256,
+                    entry.description,
+                );
+            }
+            Ok(())
+        }
+        Commands::Engine {
+            command:
+                EngineCommands::Install {
+                    kind,
+                    id,
+                    url,
+                    sha256,
+                    workers,
+                    no_proxy,
+                },
+        } => {
+            let paths = PhotonPaths::resolve()?;
+            let engine_kind = match kind {
+                EngineKindArg::Wine => EngineKind::Wine,
+                EngineKindArg::Dxmt => EngineKind::Dxmt,
+            };
+            let summary = install_engine(
+                &paths,
+                engine_kind,
+                &id,
+                url.as_deref(),
+                sha256.as_deref(),
+                workers,
+                !no_proxy,
+            )?;
+            println!(
+                "installed {} engine: id={} version={} sha256={} cached={} chunked={}",
+                summary.kind.as_str(),
+                summary.id,
+                summary.version,
+                summary.sha256,
+                summary.reused_cache,
+                summary.used_chunked,
+            );
+            Ok(())
+        }
+        Commands::Engine {
+            command: EngineCommands::Inspect { kind, id },
+        } => {
+            let paths = PhotonPaths::resolve()?;
+            let info = match kind {
+                EngineKindArg::Wine => inspect_wine_engine(&paths, &id)?,
+                EngineKindArg::Dxmt => inspect_dxmt_engine(&paths, &id)?,
+            };
+            println!(
+                "kind:     {}\n\
+                 id:       {}\n\
+                 version:  {}\n\
+                 root:     {}\n\
+                 sha256:   {}\n\
+                 overlays: {}\n\
+                 prefixes: {}",
+                info.kind.as_str(),
+                info.id,
+                info.version,
+                info.root,
+                info.sha256.as_deref().unwrap_or("(none)"),
+                if info.overlays.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    info.overlays.join(", ")
+                },
+                if info.prefixes.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    info.prefixes.join(", ")
+                },
+            );
+            Ok(())
+        }
+        Commands::Engine {
+            command: EngineCommands::Rm { kind, id, force },
+        } => {
+            let paths = PhotonPaths::resolve()?;
+            let engine_kind = match kind {
+                EngineKindArg::Wine => EngineKind::Wine,
+                EngineKindArg::Dxmt => EngineKind::Dxmt,
+            };
+            remove_engine(&paths, engine_kind, &id, force)?;
+            println!("removed {} engine: {id}", engine_kind.as_str());
+            Ok(())
+        }
+        Commands::Cache {
+            command:
+                CacheCommands::Clean {
+                    downloads,
+                    dxmt,
+                    logs,
+                    overlays,
+                    all,
+                },
+        } => {
+            let paths = PhotonPaths::resolve()?;
+            let report = clean_cache(
+                &paths,
+                CacheCleanOptions {
+                    downloads: downloads || all,
+                    dxmt: dxmt || all,
+                    logs: logs || all,
+                    overlays: overlays || all,
+                },
+            )?;
+            println!(
+                "cleaned cache: removed={} freed_bytes={}",
+                report.removed_entries, report.freed_bytes
+            );
+            Ok(())
+        }
+        Commands::Init { recipe, skip_deps } => {
             let paths = PhotonPaths::resolve()?;
             let parsed = Recipe::from_file(&recipe)?;
-            let summary = init_recipe_prefix(&paths, &parsed)?;
+            let summary = init_recipe_prefix_with_deps(&paths, &parsed, skip_deps)?;
             println!(
                 "initialized prefix: game={} wine={} backend={} overlay={} base={} pfx={}",
                 summary.game_id,
@@ -239,6 +504,7 @@ pub fn run() -> Result<()> {
             debug,
             dry_run,
             timeout,
+            override_exe,
             extra_args,
         } => {
             let paths = PhotonPaths::resolve()?;
@@ -258,15 +524,25 @@ pub fn run() -> Result<()> {
                     debug,
                     dry_run,
                     timeout_secs: timeout,
+                    override_exe,
                     extra_args,
                 },
             )?;
             if result.dry_run {
                 return Ok(());
             }
+            if result.interrupted {
+                return Err(PhotonError::ExitStatus {
+                    code: 130,
+                    details: format!(
+                        "interrupted by signal (exit 130); log: {}",
+                        result.log_file.display()
+                    ),
+                });
+            }
             if result.timed_out {
-                return Err(PhotonError::CommandFailed {
-                    cmd: "run".to_string(),
+                return Err(PhotonError::ExitStatus {
+                    code: 124,
                     details: format!(
                         "timed out after {}s (exit 124); log: {}",
                         timeout.unwrap_or(0),
@@ -282,10 +558,11 @@ pub fn run() -> Result<()> {
             if result.exit_code == 0 {
                 Ok(())
             } else {
-                Err(PhotonError::CommandFailed {
-                    cmd: format!("run {}", parsed.game.id),
+                Err(PhotonError::ExitStatus {
+                    code: result.exit_code,
                     details: format!(
-                        "exit code {} (log: {})",
+                        "run {} failed with exit code {} (log: {})",
+                        parsed.game.id,
                         result.exit_code,
                         result.log_file.display()
                     ),
@@ -306,6 +583,196 @@ pub fn run() -> Result<()> {
             let paths = PhotonPaths::resolve()?;
             let pfx = reset_prefix(&paths, &game_id)?;
             println!("reset prefix: {game_id} -> {}", pfx.display());
+            Ok(())
+        }
+        Commands::Prefix {
+            command:
+                PrefixCommands::Snapshot {
+                    command:
+                        SnapshotCommands::Create {
+                            game_id,
+                            name,
+                            note,
+                        },
+                },
+        } => {
+            let paths = PhotonPaths::resolve()?;
+            let meta = create_snapshot(&paths, &game_id, name.as_deref(), note.as_deref())?;
+            println!(
+                "created snapshot: {}/{} (wine={} backend={} arch={:?}{})",
+                meta.game_id,
+                meta.id,
+                meta.prefix.wine_id,
+                meta.prefix.backend,
+                meta.prefix.arch,
+                meta.note
+                    .as_deref()
+                    .map(|n| format!(" note=\"{n}\""))
+                    .unwrap_or_default(),
+            );
+            Ok(())
+        }
+        Commands::Prefix {
+            command: PrefixCommands::Snapshot {
+                command: SnapshotCommands::List { game_id },
+            },
+        } => {
+            let paths = PhotonPaths::resolve()?;
+            let snaps = list_snapshots(&paths, &game_id)?;
+            if snaps.is_empty() {
+                println!("no snapshots for game: {game_id}");
+                return Ok(());
+            }
+            for s in snaps {
+                println!(
+                    "{}  created={}  wine={}  backend={}  arch={:?}{}",
+                    s.id,
+                    s.created_at_unix,
+                    s.prefix.wine_id,
+                    s.prefix.backend,
+                    s.prefix.arch,
+                    s.note
+                        .as_deref()
+                        .map(|n| format!("  note=\"{n}\""))
+                        .unwrap_or_default(),
+                );
+            }
+            Ok(())
+        }
+        Commands::Prefix {
+            command:
+                PrefixCommands::Snapshot {
+                    command:
+                        SnapshotCommands::Restore {
+                            game_id,
+                            snapshot_id,
+                        },
+                },
+        } => {
+            let paths = PhotonPaths::resolve()?;
+            let meta = restore_snapshot(&paths, &game_id, &snapshot_id)?;
+            println!(
+                "restored snapshot: {}/{} (wine={} backend={} arch={:?})",
+                meta.game_id, meta.id, meta.prefix.wine_id, meta.prefix.backend, meta.prefix.arch,
+            );
+            Ok(())
+        }
+        Commands::Prefix {
+            command:
+                PrefixCommands::Snapshot {
+                    command:
+                        SnapshotCommands::Rm {
+                            game_id,
+                            snapshot_id,
+                        },
+                },
+        } => {
+            let paths = PhotonPaths::resolve()?;
+            remove_snapshot(&paths, &game_id, &snapshot_id)?;
+            println!("removed snapshot: {game_id}/{snapshot_id}");
+            Ok(())
+        }
+        Commands::Prefix {
+            command:
+                PrefixCommands::Deps {
+                    command:
+                        DepsCommands::Install {
+                            game_id,
+                            deps,
+                            no_snapshot,
+                            winetricks_url,
+                            winetricks_sha256,
+                            no_proxy,
+                            timeout,
+                        },
+                },
+        } => {
+            let paths = PhotonPaths::resolve()?;
+            validate_game_id(&game_id)?;
+            let manifest = paths.game_prefix_dir(&game_id).join(PREFIX_MANIFEST);
+            if !manifest.is_file() {
+                return Err(PhotonError::PrefixNotFound(game_id));
+            }
+            let meta: PrefixMetadata = read_toml_file(&manifest)?;
+            let wine = load_wine_engine(&paths, &meta.wine_id)?;
+            let backend_kind = match meta.backend.as_str() {
+                "builtin" => GraphicsBackendKind::Builtin,
+                "dxmt" => GraphicsBackendKind::Dxmt,
+                other => {
+                    return Err(PhotonError::InvalidRecipe(format!(
+                        "unknown backend '{other}' in prefix manifest for '{game_id}'"
+                    )));
+                }
+            };
+            let synthetic = Recipe {
+                schema_version: crate::recipe::SCHEMA_VERSION,
+                game: crate::recipe::GameConfig {
+                    id: meta.game_id.clone(),
+                    name: None,
+                    exe: "cmd.exe".to_string(),
+                    args: Vec::new(),
+                    workdir: None,
+                },
+                engine: crate::recipe::EngineConfig {
+                    wine: meta.wine_id.clone(),
+                    sync: crate::recipe::SyncMode::Auto,
+                },
+                graphics: crate::recipe::GraphicsConfig {
+                    backend: backend_kind,
+                    version: meta.backend_version.clone(),
+                    hud: false,
+                },
+                prefix: crate::recipe::PrefixConfig::default(),
+                env: Default::default(),
+                process_overrides: Default::default(),
+            };
+            let backend = resolve_backend(&paths, &synthetic)?;
+            backend.check_wine_compatibility(&wine)?;
+            let overlay = ensure_runtime_overlay(&paths, &wine, backend.as_ref())?;
+            let result = install_deps(
+                &paths,
+                &overlay,
+                &game_id,
+                &deps,
+                DepsOptions {
+                    auto_snapshot: !no_snapshot,
+                    winetricks_url,
+                    winetricks_sha256,
+                    use_proxy: !no_proxy,
+                    timeout_secs: timeout,
+                },
+            )?;
+            println!(
+                "deps updated for {game_id}: installed={:?} already_installed={:?}{}",
+                result.installed_now,
+                result.already_installed,
+                result
+                    .snapshot_id
+                    .as_deref()
+                    .map(|s| format!(" snapshot={s}"))
+                    .unwrap_or_default(),
+            );
+            Ok(())
+        }
+        Commands::Prefix {
+            command: PrefixCommands::Deps {
+                command: DepsCommands::List { game_id },
+            },
+        } => {
+            let paths = PhotonPaths::resolve()?;
+            validate_game_id(&game_id)?;
+            let manifest = paths.game_prefix_dir(&game_id).join(PREFIX_MANIFEST);
+            if !manifest.is_file() {
+                return Err(PhotonError::PrefixNotFound(game_id));
+            }
+            let meta: PrefixMetadata = read_toml_file(&manifest)?;
+            if meta.installed_deps.is_empty() {
+                println!("no deps installed for game: {game_id}");
+            } else {
+                for dep in meta.installed_deps {
+                    println!("{dep}");
+                }
+            }
             Ok(())
         }
     }
@@ -330,7 +797,8 @@ fn format_paths_text(paths: &PhotonPaths) -> String {
          downloads_dir: {}\n\
          dxmt_cache:    {}\n\
          logs_dir:      {}\n\
-         tmp_dir:       {}\n",
+         tmp_dir:       {}\n\
+         tools_dir:     {}\n",
         paths.config_dir.display(),
         paths.data_dir.display(),
         paths.cache_dir.display(),
@@ -344,6 +812,7 @@ fn format_paths_text(paths: &PhotonPaths) -> String {
         paths.dxmt_cache_dir().display(),
         paths.logs_dir().display(),
         paths.tmp_dir().display(),
+        paths.tools_dir().display(),
     )
 }
 
@@ -396,6 +865,7 @@ pub(crate) fn format_paths_json(paths: &PhotonPaths) -> String {
         ),
         field("logs_dir", paths.logs_dir().display().to_string()),
         field("tmp_dir", paths.tmp_dir().display().to_string()),
+        field("tools_dir", paths.tools_dir().display().to_string()),
     ];
     format!("{{\n{}\n}}\n", lines.join(",\n"))
 }
@@ -432,9 +902,10 @@ mod tests {
             "--no-hud",
             "--timeout",
             "15",
+            "--override-exe",
+            r"C:\Launcher.exe",
             "--",
-            "-mode",
-            "dx11",
+            "--arg1",
         ])
         .expect("should parse valid run args");
 
@@ -443,15 +914,102 @@ mod tests {
                 hud,
                 no_hud,
                 timeout,
+                override_exe,
                 extra_args,
                 ..
             } => {
                 assert!(!hud);
                 assert!(no_hud);
                 assert_eq!(timeout, Some(15));
-                assert_eq!(extra_args, vec!["-mode", "dx11"]);
+                assert_eq!(override_exe.as_deref(), Some(r"C:\Launcher.exe"));
+                assert_eq!(extra_args, vec!["--arg1"]);
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn clap_parses_prefix_snapshot_subcommands() {
+        let create = Cli::try_parse_from([
+            "photon",
+            "prefix",
+            "snapshot",
+            "create",
+            "demo",
+            "--name",
+            "clean",
+            "--note",
+            "baseline",
+        ])
+        .expect("parse snapshot create");
+        assert!(matches!(
+            create.command,
+            Commands::Prefix {
+                command: PrefixCommands::Snapshot {
+                    command: SnapshotCommands::Create {
+                        game_id,
+                        name: Some(name),
+                        note: Some(note),
+                    }
+                }
+            } if game_id == "demo" && name == "clean" && note == "baseline"
+        ));
+
+        assert!(Cli::try_parse_from(["photon", "prefix", "snapshot", "list", "demo"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["photon", "prefix", "snapshot", "restore", "demo", "clean"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["photon", "prefix", "snapshot", "rm", "demo", "clean"]).is_ok()
+        );
+    }
+
+    #[test]
+    fn clap_parses_engine_cache_init_and_deps_commands() {
+        assert!(Cli::try_parse_from(["photon", "engine", "available"]).is_ok());
+        assert!(Cli::try_parse_from(["photon", "engine", "available", "wine"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "photon",
+                "engine",
+                "install",
+                "dxmt",
+                "v0.81",
+                "--workers",
+                "2",
+                "--no-proxy",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["photon", "engine", "inspect", "wine", "s1"]).is_ok());
+        assert!(Cli::try_parse_from(["photon", "engine", "rm", "dxmt", "v0.81", "--force"]).is_ok());
+        assert!(Cli::try_parse_from(["photon", "cache", "clean"]).is_err());
+        assert!(Cli::try_parse_from(["photon", "cache", "clean", "--all"]).is_ok());
+        assert!(Cli::try_parse_from(["photon", "init", "game.toml", "--skip-deps"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "photon",
+                "prefix",
+                "deps",
+                "install",
+                "demo",
+                "vcrun2019",
+                "--no-snapshot",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["photon", "prefix", "deps", "list", "demo"]).is_ok());
+
+        let err_124 = PhotonError::ExitStatus {
+            code: 124,
+            details: "timed out".to_string(),
+        };
+        assert_eq!(err_124.exit_code(), 124);
+        let err_130 = PhotonError::ExitStatus {
+            code: 130,
+            details: "interrupted".to_string(),
+        };
+        assert_eq!(err_130.exit_code(), 130);
     }
 }

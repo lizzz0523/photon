@@ -1,5 +1,9 @@
+pub mod appdefaults;
+pub mod deps;
 pub mod registry;
+pub mod snapshot;
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -7,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::backend::resolve_backend;
 use crate::engine::overlay::{OverlayRuntime, ensure_runtime_overlay};
@@ -32,6 +36,12 @@ pub struct PrefixMetadata {
     pub backend_version: Option<String>,
     pub arch: PrefixArch,
     pub headless_safe: bool,
+    #[serde(default)]
+    pub managed_app_defaults: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub managed_global_dll_overrides: Vec<String>,
+    #[serde(default)]
+    pub installed_deps: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,6 +224,66 @@ pub fn kill_wineserver(
     }
 }
 
+/// Wait for `wineserver -w` with a bounded timeout. On timeout, kills ONLY the
+/// waiter process and NEVER invokes `wineserver -k` (safe for `PrefixMode::Shared`).
+pub fn wait_wineserver_with_timeout(
+    wineserver_bin: &Path,
+    envs: &[(String, String)],
+    env_remove: &[String],
+    timeout: Duration,
+) -> Result<()> {
+    let mut cmd = Command::new(wineserver_bin);
+    cmd.arg("-w")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for k in env_remove {
+        cmd.env_remove(k);
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().map_err(|source| PhotonError::Io {
+        path: wineserver_bin.to_path_buf(),
+        source,
+    })?;
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(PhotonError::CommandFailed {
+                    cmd: format!("{} -w", wineserver_bin.display()),
+                    details: format!("{status}"),
+                });
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(PhotonError::CommandFailed {
+                        cmd: format!("{} -w", wineserver_bin.display()),
+                        details: format!("timed out after {}s", timeout.as_secs()),
+                    });
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(source) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PhotonError::Io {
+                    path: wineserver_bin.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+}
+
 fn base_prefix_is_ready(base_dir: &Path, require_headless_safe: bool) -> bool {
     let marker = base_dir.join(BASE_READY_MARKER);
     if !marker.is_file() || !base_dir.join("system.reg").is_file() {
@@ -370,6 +440,14 @@ fn check_prefix_metadata_match(existing: &PrefixMetadata, recipe: &Recipe) -> Re
 }
 
 pub fn init_recipe_prefix(paths: &PhotonPaths, recipe: &Recipe) -> Result<InitSummary> {
+    init_recipe_prefix_with_deps(paths, recipe, true)
+}
+
+pub fn init_recipe_prefix_with_deps(
+    paths: &PhotonPaths,
+    recipe: &Recipe,
+    skip_deps: bool,
+) -> Result<InitSummary> {
     recipe.validate()?;
     paths.ensure_dirs()?;
 
@@ -388,7 +466,7 @@ pub fn init_recipe_prefix(paths: &PhotonPaths, recipe: &Recipe) -> Result<InitSu
         source,
     })?;
 
-    if pfx_dir.is_dir() {
+    let mut meta = if pfx_dir.is_dir() {
         if !manifest_path.is_file() {
             return Err(PhotonError::InvalidRecipe(format!(
                 "existing prefix '{}' is missing {}; run `photon prefix rm {}` to clean it up before re-initializing",
@@ -398,6 +476,7 @@ pub fn init_recipe_prefix(paths: &PhotonPaths, recipe: &Recipe) -> Result<InitSu
         let existing: PrefixMetadata = read_toml_file(&manifest_path)?;
         check_prefix_metadata_match(&existing, recipe)?;
         backend.install_to_prefix(&pfx_dir, recipe.prefix.arch)?;
+        existing
     } else {
         let staging_pfx = unique_staging_path(&game_dir, "pfx");
         cow_clone_dir(&base_prefix, &staging_pfx)?;
@@ -421,15 +500,51 @@ pub fn init_recipe_prefix(paths: &PhotonPaths, recipe: &Recipe) -> Result<InitSu
             }
         })?;
 
-        let meta = PrefixMetadata {
+        let new_meta = PrefixMetadata {
             game_id: recipe.game.id.clone(),
             wine_id: wine.id.clone(),
             backend: backend.id().to_string(),
             backend_version: recipe.graphics.version.clone(),
             arch: recipe.prefix.arch,
             headless_safe: recipe.prefix.headless_safe,
+            managed_app_defaults: BTreeMap::new(),
+            managed_global_dll_overrides: Vec::new(),
+            installed_deps: Vec::new(),
         };
-        write_toml_file(&manifest_path, &meta)?;
+        write_toml_file(&manifest_path, &new_meta)?;
+        new_meta
+    };
+
+    if !recipe.process_overrides.dll_overrides.is_empty()
+        || !meta.managed_app_defaults.is_empty()
+        || !meta.managed_global_dll_overrides.is_empty()
+    {
+        let sync_res = appdefaults::sync_app_defaults(
+            &overlay,
+            &pfx_dir,
+            paths,
+            &recipe.process_overrides.dll_overrides,
+            &meta.managed_app_defaults,
+            &backend.dll_overrides(),
+            &meta.managed_global_dll_overrides,
+        )?;
+        if sync_res.managed_app_defaults != meta.managed_app_defaults
+            || sync_res.managed_global_dll_overrides != meta.managed_global_dll_overrides
+        {
+            meta.managed_app_defaults = sync_res.managed_app_defaults;
+            meta.managed_global_dll_overrides = sync_res.managed_global_dll_overrides;
+            write_toml_file(&manifest_path, &meta)?;
+        }
+    }
+
+    if !skip_deps && !recipe.prefix.deps.is_empty() {
+        deps::install_deps(
+            paths,
+            &overlay,
+            &recipe.game.id,
+            &recipe.prefix.deps,
+            deps::DepsOptions::default(),
+        )?;
     }
 
     Ok(InitSummary {
@@ -491,19 +606,27 @@ pub fn reset_prefix(paths: &PhotonPaths, game_id: &str) -> Result<PathBuf> {
     };
     backend.check_wine_compatibility(&wine)?;
 
-    // Stage and populate the replacement prefix BEFORE touching the existing pfx/.
+    // Stage and populate the replacement prefix AND reset metadata BEFORE touching existing pfx/.
     let pfx_dir = game_dir.join("pfx");
     let staging_pfx = unique_staging_path(&game_dir, "pfx-reset");
+    let staging_manifest = unique_staging_path(&game_dir, "prefix-toml-reset");
     cow_clone_dir(&base_prefix, &staging_pfx)?;
+
+    let mut reset_meta = meta.clone();
+    reset_meta.installed_deps.clear();
+    reset_meta.managed_app_defaults.clear();
+    reset_meta.managed_global_dll_overrides.clear();
 
     let prep_res = (|| -> Result<()> {
         make_writable_no_follow(&staging_pfx)?;
         backend.install_to_prefix(&staging_pfx, meta.arch)?;
+        write_toml_file(&staging_manifest, &reset_meta)?;
         Ok(())
     })();
 
     if let Err(err) = prep_res {
         let _ = remove_dir_force(&staging_pfx);
+        let _ = fs::remove_file(&staging_manifest);
         return Err(err);
     }
 
@@ -511,6 +634,7 @@ pub fn reset_prefix(paths: &PhotonPaths, game_id: &str) -> Result<PathBuf> {
         let bak = unique_staging_path(&game_dir, "pfx-old");
         fs::rename(&pfx_dir, &bak).map_err(|source| {
             let _ = remove_dir_force(&staging_pfx);
+            let _ = fs::remove_file(&staging_manifest);
             PhotonError::Io {
                 path: pfx_dir.clone(),
                 source,
@@ -522,12 +646,31 @@ pub fn reset_prefix(paths: &PhotonPaths, game_id: &str) -> Result<PathBuf> {
     };
 
     if let Err(source) = fs::rename(&staging_pfx, &pfx_dir) {
-        if let Some(bak) = backup_dir {
-            let _ = fs::rename(&bak, &pfx_dir);
+        if let Some(ref bak) = backup_dir
+            && let Err(rb_err) = fs::rename(bak, &pfx_dir)
+        {
+            error!(backup = %bak.display(), error = %rb_err, "failed to roll back prefix backup after reset rename failure");
         }
         let _ = remove_dir_force(&staging_pfx);
+        let _ = fs::remove_file(&staging_manifest);
         return Err(PhotonError::Io {
             path: pfx_dir,
+            source,
+        });
+    }
+
+    if let Err(source) = fs::rename(&staging_manifest, &manifest_path) {
+        let failed = unique_staging_path(&game_dir, "pfx-reset-failed");
+        let _ = fs::rename(&pfx_dir, &failed);
+        if let Some(ref bak) = backup_dir
+            && let Err(rb_err) = fs::rename(bak, &pfx_dir)
+        {
+            error!(backup = %bak.display(), error = %rb_err, "failed to roll back prefix backup after reset manifest rename failure");
+        }
+        let _ = remove_dir_force(&failed);
+        let _ = fs::remove_file(&staging_manifest);
+        return Err(PhotonError::Io {
+            path: manifest_path,
             source,
         });
     }
@@ -565,6 +708,7 @@ mod tests {
             supports_esync: false,
             supports_dxmt_metal_view: supports_dxmt,
             supports_wow64: true,
+            sha256: None,
         };
         write_toml_file(&wine_dir.join(ENGINE_MANIFEST), &wine_meta).expect("write wine manifest");
 
@@ -603,6 +747,7 @@ mod tests {
                 arch,
                 mode: PrefixMode::Exclusive,
                 headless_safe: true,
+                deps: Vec::new(),
             },
             env: Default::default(),
             process_overrides: Default::default(),
@@ -629,6 +774,9 @@ mod tests {
             backend_version: None,
             arch: PrefixArch::Win64,
             headless_safe: true,
+            managed_app_defaults: BTreeMap::new(),
+            managed_global_dll_overrides: Vec::new(),
+            installed_deps: Vec::new(),
         };
         write_toml_file(&game_dir.join(PREFIX_MANIFEST), &meta).expect("write manifest");
 
@@ -667,6 +815,9 @@ mod tests {
             backend_version: None,
             arch: PrefixArch::Win64,
             headless_safe: true,
+            managed_app_defaults: BTreeMap::new(),
+            managed_global_dll_overrides: Vec::new(),
+            installed_deps: Vec::new(),
         };
         write_toml_file(&game_dir.join(PREFIX_MANIFEST), &bad_meta).unwrap();
 

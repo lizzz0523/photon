@@ -54,7 +54,7 @@ src/
 
 ## 3. 自动化验证结果（沙箱内 `--offline`）
 
-- **`cargo test --offline`**：**26 passed; 0 failed**
+- **`cargo test --offline`**：**45 passed; 0 failed**（独立代码审查二轮 `APPROVE` 加固提交 `5fac218`，零 `unsafe`，零生产路径 `unwrap()`/`expect()`）
   - 覆盖路径优先级/XDG/Time Machine xattr、Recipe v1 与 `WINEDLLOVERRIDES` 合并、APFS CoW + 符号链接保护探测、Wine 二进制符号探测（`msync`/`esync`/4 个 `macdrv_*`/`wow64`）、多布局根目录发现、DXMT 兼容性拒绝与 64/32 位 `.bak` 注入、`user.reg` 含 NUL/非 UTF-8 字节解析、`prefix reset/rm`、`init_recipe_prefix` 幂等保留存档标记、`runner` 同步原语/HUD/debug 预设/`workdir` 自动推导与 `--dry-run`。
 - **`cargo clippy --offline --all-targets -- -D warnings`**：**0 warnings, 0 errors**。
 

@@ -91,6 +91,8 @@ pub struct PrefixConfig {
     pub mode: PrefixMode,
     #[serde(default = "default_true")]
     pub headless_safe: bool,
+    #[serde(default)]
+    pub deps: Vec<String>,
 }
 
 impl Default for PrefixConfig {
@@ -99,6 +101,7 @@ impl Default for PrefixConfig {
             arch: PrefixArch::default(),
             mode: PrefixMode::default(),
             headless_safe: default_true(),
+            deps: Vec::new(),
         }
     }
 }
@@ -213,8 +216,113 @@ impl Recipe {
             }
         }
 
+        let mut seen_arg_exes = std::collections::HashSet::new();
+        for exe in self.process_overrides.args.keys() {
+            validate_exe_name(exe)?;
+            if !seen_arg_exes.insert(exe.to_ascii_lowercase()) {
+                return Err(PhotonError::InvalidRecipe(format!(
+                    "duplicate case-insensitive executable key '{exe}' in process_overrides.args"
+                )));
+            }
+        }
+        let mut seen_dll_exes = std::collections::HashSet::new();
+        for (exe, spec) in &self.process_overrides.dll_overrides {
+            validate_exe_name(exe)?;
+            if !seen_dll_exes.insert(exe.to_ascii_lowercase()) {
+                return Err(PhotonError::InvalidRecipe(format!(
+                    "duplicate case-insensitive executable key '{exe}' in process_overrides.dll_overrides"
+                )));
+            }
+            parse_dll_override_pairs(spec)?;
+        }
+
+        for dep in &self.prefix.deps {
+            validate_dep_name(dep)?;
+        }
+
         Ok(())
     }
+}
+
+pub fn validate_dep_name(dep: &str) -> Result<()> {
+    let valid_len = !dep.is_empty() && dep.len() <= 64;
+    let valid_chars = dep
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    let safe_prefix = !dep.starts_with('-') && !dep.starts_with('.');
+    let safe_dots = !dep.contains("..");
+
+    if valid_len && valid_chars && safe_prefix && safe_dots {
+        Ok(())
+    } else {
+        Err(PhotonError::InvalidRecipe(format!(
+            "invalid winetricks dependency name '{dep}': must be 1..=64 ASCII chars of [a-zA-Z0-9._-], not start with '-' or '.', and not contain '..'"
+        )))
+    }
+}
+
+pub fn validate_exe_name(name: &str) -> Result<()> {
+    let valid_len = !name.is_empty() && name.len() <= 128;
+    let has_forbidden = name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains('"')
+        || name.contains('=')
+        || name.chars().any(|c| c == '\0' || c.is_control());
+
+    if valid_len && !has_forbidden {
+        Ok(())
+    } else {
+        Err(PhotonError::InvalidRecipe(format!(
+            "invalid process_overrides executable name '{name}'"
+        )))
+    }
+}
+
+pub fn dll_override_to_registry_value(mode: &str) -> Result<&'static str> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "n" | "native" => Ok("native"),
+        "b" | "builtin" => Ok("builtin"),
+        "n,b" | "native,builtin" => Ok("native,builtin"),
+        "b,n" | "builtin,native" => Ok("builtin,native"),
+        "d" | "" => Ok(""),
+        other => Err(PhotonError::InvalidRecipe(format!(
+            "invalid DLL override mode '{other}' (expected n, b, n,b, b,n, native, builtin, d, or empty)"
+        ))),
+    }
+}
+
+pub fn parse_dll_override_pairs(spec: &str) -> Result<Vec<(String, String)>> {
+    let mut pairs = Vec::new();
+    for segment in spec.split(';') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        let (dll_list, mode) = segment.split_once('=').ok_or_else(|| {
+            PhotonError::InvalidRecipe(format!(
+                "invalid DLL override segment '{segment}' (expected dll=mode)"
+            ))
+        })?;
+        let reg_mode = dll_override_to_registry_value(mode)?.to_string();
+        for dll in dll_list.split(',') {
+            let dll = dll.trim();
+            if dll.is_empty() {
+                continue;
+            }
+            if dll.contains('/')
+                || dll.contains('\\')
+                || dll.contains('"')
+                || dll.chars().any(|c| c == '\0' || c.is_control())
+            {
+                return Err(PhotonError::InvalidRecipe(format!(
+                    "invalid DLL name '{dll}' in override '{segment}'"
+                )));
+            }
+            pairs.push((dll.to_string(), reg_mode.clone()));
+        }
+    }
+    Ok(pairs)
 }
 
 /// Shared safe identifier validator for game IDs, engine IDs, and backend versions.
@@ -538,5 +646,66 @@ backend = "dxmt"
     fn merge_dll_overrides_handles_none_user_value() {
         let base = [("dxgi", "n,b"), ("d3d11", "n,b")];
         assert_eq!(merge_dll_overrides(&base, None), "d3d11=n,b;dxgi=n,b");
+    }
+
+    #[test]
+    fn validates_process_overrides_exe_names_and_dll_modes() {
+        assert!(validate_exe_name("Launcher.exe").is_ok());
+        assert!(validate_exe_name("steamwebhelper.exe").is_ok());
+        for bad in ["", "dir/app.exe", "C:\\app.exe", "..app.exe", "a\"b.exe", "a=b.exe", "bad\n.exe"] {
+            assert!(validate_exe_name(bad).is_err(), "expected error for {bad:?}");
+        }
+
+        assert_eq!(dll_override_to_registry_value("n").unwrap(), "native");
+        assert_eq!(dll_override_to_registry_value("native").unwrap(), "native");
+        assert_eq!(dll_override_to_registry_value("b").unwrap(), "builtin");
+        assert_eq!(dll_override_to_registry_value("builtin").unwrap(), "builtin");
+        assert_eq!(dll_override_to_registry_value("n,b").unwrap(), "native,builtin");
+        assert_eq!(dll_override_to_registry_value("b,n").unwrap(), "builtin,native");
+        assert_eq!(dll_override_to_registry_value("d").unwrap(), "");
+        assert_eq!(dll_override_to_registry_value("").unwrap(), "");
+        assert!(dll_override_to_registry_value("bogus").is_err());
+
+        let pairs = parse_dll_override_pairs("d3d11,dxgi=b; d3dcompiler_47=n,b; winmm=d").unwrap();
+        assert_eq!(
+            pairs,
+            vec![
+                ("d3d11".to_string(), "builtin".to_string()),
+                ("dxgi".to_string(), "builtin".to_string()),
+                ("d3dcompiler_47".to_string(), "native,builtin".to_string()),
+                ("winmm".to_string(), "".to_string()),
+            ]
+        );
+        assert!(parse_dll_override_pairs("missing_equals").is_err());
+
+        // Reject case-insensitive duplicate exe keys in process_overrides
+        let dup_toml = r#"
+schema_version = 1
+[game]
+id = "demo"
+exe = "demo.exe"
+[engine]
+wine = "mock-wine"
+[graphics]
+backend = "builtin"
+[process_overrides.dll_overrides]
+"Launcher.exe" = "d3d11=b"
+"launcher.exe" = "dxgi=b"
+"#;
+        let err = Recipe::parse_toml(dup_toml).expect_err("duplicate exe key");
+        assert!(matches!(err, PhotonError::InvalidRecipe(ref m) if m.contains("duplicate")));
+    }
+
+    #[test]
+    fn validates_prefix_deps_names() {
+        assert!(validate_dep_name("vcrun2019").is_ok());
+        assert!(validate_dep_name("d3dcompiler_47").is_ok());
+        assert!(validate_dep_name("DXVK_1.0-test").is_ok());
+        for bad in ["", "../bad", "-q", "has space", ".hidden", "a..b"] {
+            assert!(
+                validate_dep_name(bad).is_err(),
+                "expected invalid dep error for {bad:?}"
+            );
+        }
     }
 }

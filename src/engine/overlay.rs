@@ -9,7 +9,7 @@ use crate::engine::{
 use crate::error::{PhotonError, Result};
 use crate::paths::PhotonPaths;
 
-const OVERLAY_READY_MARKER: &str = ".photon-overlay-ready";
+pub const OVERLAY_READY_MARKER: &str = ".photon-overlay-ready";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayRuntime {
@@ -45,7 +45,9 @@ fn overlay_stamp(
     })?;
     let backend_stamp = backend.stamp()?;
     Ok(format!(
-        "cache_key={}\nbackend_id={}\n---wine---\n{}\n---backend---\n{}",
+        "wine_id={}\nbackend_key={}\ncache_key={}\nbackend_id={}\n---wine---\n{}\n---backend---\n{}",
+        wine.id,
+        backend.cache_key(),
         backend.cache_key(),
         backend.id(),
         wine_manifest,
@@ -184,6 +186,7 @@ mod tests {
             supports_esync: false,
             supports_dxmt_metal_view: false,
             supports_wow64: false,
+            sha256: None,
         };
         write_toml_file(&dir.join(ENGINE_MANIFEST), &meta).unwrap();
         meta

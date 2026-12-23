@@ -70,8 +70,34 @@ pub fn run_doctor(paths: &PhotonPaths) -> DoctorReport {
 
     checks.push(probe_apfs_cow(&paths.data_dir));
     checks.push(check_engines(paths));
+    checks.push(check_winetricks(paths));
 
     DoctorReport { checks }
+}
+
+fn check_winetricks(paths: &PhotonPaths) -> CheckItem {
+    let cabextract = if crate::prefix::deps::check_host_tool("cabextract") {
+        "cabextract available"
+    } else {
+        "cabextract not on PATH (optional for some verbs)"
+    };
+    let wt = paths.winetricks_bin();
+    if wt.is_file() {
+        CheckItem {
+            name: "winetricks",
+            status: CheckStatus::Pass,
+            detail: format!("cached at {} ({cabextract})", wt.display()),
+        }
+    } else {
+        CheckItem {
+            name: "winetricks",
+            status: CheckStatus::Warn,
+            detail: format!(
+                "not cached yet; will download on demand to {} ({cabextract})",
+                wt.display()
+            ),
+        }
+    }
 }
 
 fn check_rosetta() -> CheckItem {
@@ -394,6 +420,7 @@ mod tests {
                 supports_esync: false,
                 supports_dxmt_metal_view: false,
                 supports_wow64: false,
+                sha256: None,
             },
         )
         .unwrap();
@@ -416,6 +443,7 @@ mod tests {
                 supports_esync: false,
                 supports_dxmt_metal_view: false,
                 supports_wow64: false,
+                sha256: None,
             },
         )
         .unwrap();

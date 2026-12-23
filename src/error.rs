@@ -24,6 +24,37 @@ pub enum PhotonError {
     #[error("prefix not found: {0}")]
     PrefixNotFound(String),
 
+    #[error("invalid snapshot id '{0}': must be 1..=64 chars of [a-z0-9._-], not start with '.' or '-', and not contain '..'")]
+    InvalidSnapshotId(String),
+
+    #[error("snapshot not found: {game_id}/{snapshot_id}")]
+    SnapshotNotFound {
+        game_id: String,
+        snapshot_id: String,
+    },
+
+    #[error("snapshot already exists: {game_id}/{snapshot_id}")]
+    SnapshotAlreadyExists {
+        game_id: String,
+        snapshot_id: String,
+    },
+
+    #[error("checksum mismatch: expected {expected}, got {actual}")]
+    ChecksumMismatch { expected: String, actual: String },
+
+    #[error("download failed ({url}): {details}")]
+    DownloadFailed { url: String, details: String },
+
+    #[error("{kind} engine '{id}' is in use by prefix(es): {}", prefixes.join(", "))]
+    EngineInUse {
+        kind: String,
+        id: String,
+        prefixes: Vec<String>,
+    },
+
+    #[error("catalog entry not found for {kind} engine '{id}'")]
+    CatalogEntryNotFound { kind: String, id: String },
+
     #[error("unsupported recipe schema_version: expected {expected}, got {actual}")]
     UnsupportedSchemaVersion { expected: u32, actual: u32 },
 
@@ -42,4 +73,16 @@ pub enum PhotonError {
 
     #[error("command failed ({cmd}): {details}")]
     CommandFailed { cmd: String, details: String },
+
+    #[error("{details}")]
+    ExitStatus { code: i32, details: String },
+}
+
+impl PhotonError {
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::ExitStatus { code, .. } => (*code).clamp(1, 255) as u8,
+            _ => 1,
+        }
+    }
 }

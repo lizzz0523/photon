@@ -3,8 +3,8 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,7 +14,8 @@ use crate::backend::{GraphicsBackend, resolve_backend};
 use crate::engine::{WineEngine, join_rel, load_wine_engine};
 use crate::error::{PhotonError, Result};
 use crate::paths::{PhotonPaths, absolutize_if_relative};
-use crate::prefix::{init_recipe_prefix, kill_wineserver, run_wine_with_timeout};
+use crate::prefix::appdefaults::{expand_app_defaults, normalize_dll_name};
+use crate::prefix::{init_recipe_prefix, kill_wineserver, wait_wineserver_with_timeout};
 use crate::recipe::{PrefixArch, PrefixMode, Recipe, SyncMode, merge_dll_overrides};
 
 #[derive(Debug, Clone, Default)]
@@ -23,6 +24,7 @@ pub struct RunOptions {
     pub debug: Option<String>,
     pub dry_run: bool,
     pub timeout_secs: Option<u64>,
+    pub override_exe: Option<String>,
     pub extra_args: Vec<String>,
 }
 
@@ -93,8 +95,38 @@ impl LaunchPlan {
 pub struct RunResult {
     pub exit_code: i32,
     pub timed_out: bool,
+    pub interrupted: bool,
     pub log_file: PathBuf,
     pub dry_run: bool,
+}
+
+pub fn install_signal_handler() -> Arc<AtomicBool> {
+    static FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        let flag = Arc::new(AtomicBool::new(false));
+        let handler_flag = Arc::clone(&flag);
+        if let Err(err) = ctrlc::set_handler(move || {
+            handler_flag.store(true, Ordering::SeqCst);
+        }) {
+            warn!(error = %err, "failed to install SIGINT/SIGTERM handler");
+        }
+        flag
+    })
+    .clone()
+}
+
+pub fn exe_basename(exe: &str) -> &str {
+    exe.rsplit(['/', '\\']).next().unwrap_or(exe)
+}
+
+pub fn resolve_process_override_args(recipe: &Recipe, target_exe: &str) -> Vec<String> {
+    let target = exe_basename(target_exe);
+    for (exe, args) in &recipe.process_overrides.args {
+        if exe.eq_ignore_ascii_case(target) {
+            return args.clone();
+        }
+    }
+    Vec::new()
 }
 
 pub fn resolve_winedebug(spec: &str) -> Result<String> {
@@ -120,11 +152,15 @@ pub fn resolve_winedebug(spec: &str) -> Result<String> {
 }
 
 /// Translate a Windows or POSIX `workdir` path into a host path inside `prefix_dir`.
-pub fn resolve_workdir(recipe: &Recipe, prefix_dir: &Path) -> Result<Option<PathBuf>> {
+pub fn resolve_workdir(
+    recipe: &Recipe,
+    target_exe: &str,
+    prefix_dir: &Path,
+) -> Result<Option<PathBuf>> {
     let raw = match recipe.game.workdir.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => s,
         _ => {
-            let exe_path = Path::new(&recipe.game.exe);
+            let exe_path = Path::new(target_exe);
             if exe_path.is_file()
                 && let Some(parent) = exe_path.parent()
             {
@@ -304,13 +340,40 @@ pub fn build_launch_plan(
         push_remove_unique(&mut env_remove, "MTL_HUD_ENABLED");
     }
 
-    // WINEDLLOVERRIDES: base headless + backend overrides + user overrides.
+    // WINEDLLOVERRIDES: base headless + backend overrides (OMITTING DLLs overridden in
+    // process_overrides.dll_overrides so Wine consults AppDefaults\<exe>\DllOverrides
+    // and HKCU\Software\Wine\DllOverrides rather than having the global env var win!).
+    let app_default_dlls: std::collections::HashSet<String> =
+        expand_app_defaults(&recipe.process_overrides.dll_overrides)?
+            .into_iter()
+            .map(|e| e.dll)
+            .collect();
+
     let mut base_overrides: Vec<(&str, &str)> = vec![("winemenubuilder.exe", "d")];
     if recipe.prefix.headless_safe {
         base_overrides.push(("mscoree", "d"));
         base_overrides.push(("mshtml", "d"));
     }
-    base_overrides.extend(backend.dll_overrides());
+    for (dll, mode) in backend.dll_overrides() {
+        if !app_default_dlls.contains(&normalize_dll_name(dll)) {
+            base_overrides.push((dll, mode));
+        }
+    }
+    // Warn if user [env].WINEDLLOVERRIDES sets a DLL that is also configured in AppDefaults.
+    if let Some(user_ov) = recipe.env.get("WINEDLLOVERRIDES")
+        && let Ok(user_pairs) = crate::recipe::parse_dll_override_pairs(user_ov)
+    {
+        for (dll, _) in user_pairs {
+            let norm = normalize_dll_name(&dll);
+            if app_default_dlls.contains(&norm) {
+                warn!(
+                    dll = %norm,
+                    "env.WINEDLLOVERRIDES overrides process_overrides.dll_overrides (AppDefaults) because Wine gives WINEDLLOVERRIDES higher precedence"
+                );
+            }
+        }
+    }
+
     let merged_overrides = merge_dll_overrides(
         &base_overrides,
         recipe.env.get("WINEDLLOVERRIDES").map(String::as_str),
@@ -334,9 +397,28 @@ pub fn build_launch_plan(
     // and stripping duplicates keeps dry-run output unambiguous).
     env_remove.retain(|k| !env.contains_key(k));
 
-    let workdir = resolve_workdir(recipe, &prefix_dir)?;
+    let trimmed_override = opts
+        .override_exe
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_exe = trimmed_override.unwrap_or(&recipe.game.exe);
+    let workdir = resolve_workdir(recipe, target_exe, &prefix_dir)?;
 
-    let mut args = recipe.game.args.clone();
+    let mut args = if trimmed_override.is_some() {
+        Vec::new()
+    } else {
+        recipe.game.args.clone()
+    };
+
+    let override_args = resolve_process_override_args(recipe, target_exe);
+    for arg in override_args {
+        let is_flag = arg.starts_with('-');
+        if is_flag && (args.contains(&arg) || opts.extra_args.contains(&arg)) {
+            continue;
+        }
+        args.push(arg);
+    }
     args.extend(opts.extra_args.iter().cloned());
 
     let log_file = unique_log_file(&paths.logs_dir(), &recipe.game.id);
@@ -344,7 +426,7 @@ pub fn build_launch_plan(
     Ok(LaunchPlan {
         wine_bin,
         wineserver_bin,
-        exe: recipe.game.exe.clone(),
+        exe: target_exe.to_string(),
         args,
         workdir,
         prefix_dir,
@@ -381,7 +463,9 @@ fn spawn_byte_tee<R: Read + Send + 'static, W: Write + Send + 'static>(
                         }
                     }
                     if let Some(out) = mirror.as_mut() {
-                        if let Err(err) = out.write_all(chunk) {
+                        if let Err(err) = out.write_all(chunk)
+                            && err.kind() != io::ErrorKind::BrokenPipe
+                        {
                             warn!(stream = stream_name, error = %err, "failed mirroring stream output");
                         }
                         let _ = out.flush();
@@ -397,7 +481,17 @@ fn spawn_byte_tee<R: Read + Send + 'static, W: Write + Send + 'static>(
     })
 }
 
-fn execute_launch_plan(plan: &LaunchPlan) -> Result<RunResult> {
+fn execute_launch_plan(plan: &LaunchPlan, signal_flag: Arc<AtomicBool>) -> Result<RunResult> {
+    if signal_flag.load(Ordering::SeqCst) {
+        return Ok(RunResult {
+            exit_code: 130,
+            timed_out: false,
+            interrupted: true,
+            log_file: plan.log_file.clone(),
+            dry_run: false,
+        });
+    }
+
     if let Some(parent) = plan.log_file.parent() {
         fs::create_dir_all(parent).map_err(|source| PhotonError::Io {
             path: parent.to_path_buf(),
@@ -447,56 +541,61 @@ fn execute_launch_plan(plan: &LaunchPlan) -> Result<RunResult> {
         .map(|s| spawn_byte_tee(s, Arc::clone(&shared_log), stderr_mirror, "stderr"));
 
     let mut timed_out = false;
-    let wait_result: Result<i32> = match plan.timeout {
-        Some(limit) => {
-            let start = Instant::now();
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break Ok(status.code().unwrap_or(1)),
-                    Ok(None) => {
-                        if start.elapsed() >= limit {
-                            timed_out = true;
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break Ok(124);
-                        }
-                        thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(source) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break Err(PhotonError::Io {
-                            path: plan.wine_bin.clone(),
-                            source,
-                        });
-                    }
+    let mut interrupted = false;
+    let start = Instant::now();
+    let wait_result: Result<i32> = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status.code().unwrap_or(1)),
+            Ok(None) => {
+                if signal_flag.load(Ordering::SeqCst) {
+                    interrupted = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Ok(130);
                 }
+                if let Some(limit) = plan.timeout
+                    && start.elapsed() >= limit
+                {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Ok(124);
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(source) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(PhotonError::Io {
+                    path: plan.wine_bin.clone(),
+                    source,
+                });
             }
         }
-        None => child
-            .wait()
-            .map(|s| s.code().unwrap_or(1))
-            .map_err(|source| PhotonError::Io {
-                path: plan.wine_bin.clone(),
-                source,
-            }),
     };
 
     // Always tear down wineserver BEFORE joining stdout/stderr reader threads
-    // in exclusive mode (or on timeout/error) to avoid pipe-inheritance deadlocks!
+    // in exclusive mode (or on error) to avoid pipe-inheritance deadlocks!
     let envs = plan.env_vec();
-    let force_kill = plan.prefix_mode == PrefixMode::Exclusive || timed_out || wait_result.is_err();
-    if force_kill {
-        kill_wineserver(&plan.wineserver_bin, &envs, &plan.env_remove);
-    } else if let Err(err) = run_wine_with_timeout(
-        &plan.wineserver_bin,
-        &["-w"],
-        &plan.wineserver_bin,
-        &envs,
-        &plan.env_remove,
-        Duration::from_secs(30),
-    ) {
-        warn!(error = %err, "wineserver -w timed out in shared mode");
+    match plan.prefix_mode {
+        PrefixMode::Exclusive => {
+            kill_wineserver(&plan.wineserver_bin, &envs, &plan.env_remove);
+        }
+        PrefixMode::Shared => {
+            let wait_timeout = if timed_out || interrupted {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(30)
+            };
+            if let Err(err) = wait_wineserver_with_timeout(
+                &plan.wineserver_bin,
+                &envs,
+                &plan.env_remove,
+                wait_timeout,
+            ) {
+                warn!(error = %err, "wineserver -w timed out in shared mode (server left running)");
+            }
+        }
     }
 
     if let Some(t) = stdout_thread {
@@ -510,6 +609,7 @@ fn execute_launch_plan(plan: &LaunchPlan) -> Result<RunResult> {
     Ok(RunResult {
         exit_code,
         timed_out,
+        interrupted,
         log_file: plan.log_file.clone(),
         dry_run: false,
     })
@@ -543,10 +643,14 @@ pub fn run_recipe(paths: &PhotonPaths, recipe: &Recipe, opts: RunOptions) -> Res
         return Ok(RunResult {
             exit_code: 0,
             timed_out: false,
+            interrupted: false,
             log_file: plan.log_file,
             dry_run: true,
         });
     }
+
+    let signal_flag = install_signal_handler();
+    signal_flag.store(false, Ordering::SeqCst);
 
     let summary = init_recipe_prefix(paths, recipe)?;
     let wine_root = join_rel(&summary.overlay_dir, &wine.root);
@@ -563,7 +667,7 @@ pub fn run_recipe(paths: &PhotonPaths, recipe: &Recipe, opts: RunOptions) -> Res
         &opts,
     )?;
 
-    execute_launch_plan(&plan)
+    execute_launch_plan(&plan, signal_flag)
 }
 
 #[cfg(test)]
@@ -588,6 +692,7 @@ mod tests {
             supports_esync: esync,
             supports_dxmt_metal_view: true,
             supports_wow64: true,
+            sha256: None,
         }
     }
 
@@ -620,6 +725,7 @@ mod tests {
                 arch: PrefixArch::Win64,
                 mode: PrefixMode::Exclusive,
                 headless_safe: true,
+                deps: Vec::new(),
             },
             env,
             process_overrides: Default::default(),
@@ -793,19 +899,19 @@ mod tests {
         let mut recipe = base_recipe(SyncMode::Auto, false);
         recipe.game.workdir = Some(r"C:\Program Files\Game\bin".to_string());
         assert_eq!(
-            resolve_workdir(&recipe, &pfx).unwrap(),
+            resolve_workdir(&recipe, &recipe.game.exe, &pfx).unwrap(),
             Some(pfx.join("drive_c/Program Files/Game/bin"))
         );
 
         recipe.game.workdir = Some(r"Z:\Users\demo\app".to_string());
         assert_eq!(
-            resolve_workdir(&recipe, &pfx).unwrap(),
+            resolve_workdir(&recipe, &recipe.game.exe, &pfx).unwrap(),
             Some(PathBuf::from("/Users/demo/app"))
         );
 
         recipe.game.workdir = Some(r"D:\Games\Cool".to_string());
         assert_eq!(
-            resolve_workdir(&recipe, &pfx).unwrap(),
+            resolve_workdir(&recipe, &recipe.game.exe, &pfx).unwrap(),
             Some(pfx.join("dosdevices/d:/Games/Cool"))
         );
 
@@ -816,7 +922,85 @@ mod tests {
         fs::write(&exe_file, b"mz").unwrap();
         recipe.game.workdir = None;
         recipe.game.exe = exe_file.display().to_string();
-        assert_eq!(resolve_workdir(&recipe, &pfx).unwrap(), Some(exe_dir));
+        assert_eq!(
+            resolve_workdir(&recipe, &recipe.game.exe, &pfx).unwrap(),
+            Some(exe_dir)
+        );
+    }
+
+    #[test]
+    fn exe_basename_and_process_override_args_and_override_exe() {
+        assert_eq!(exe_basename(r"C:\Program Files\Steam\steamwebhelper.exe"), "steamwebhelper.exe");
+        assert_eq!(exe_basename("/tmp/foo/Launcher.exe"), "Launcher.exe");
+        assert_eq!(exe_basename("cmd"), "cmd");
+
+        let tmp = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(tmp.path()), None, None, None, None).unwrap();
+        let backend = DxmtBackend::new("v0.81".to_string(), tmp.path().to_path_buf());
+        let mut recipe = base_recipe(SyncMode::Auto, false);
+        recipe.process_overrides.args.insert(
+            "steamwebhelper.exe".to_string(),
+            vec!["-no-cef-sandbox".to_string(), "-cef-disable-gpu".to_string()],
+        );
+
+        let plan = build_launch_plan(
+            &paths,
+            &recipe,
+            &mock_wine(true, true),
+            &backend,
+            mock_targets(),
+            &RunOptions {
+                override_exe: Some(r"C:\Steam\SteamWebHelper.exe".to_string()),
+                extra_args: vec!["-cef-disable-gpu".to_string(), "--extra".to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(plan.exe, r"C:\Steam\SteamWebHelper.exe");
+        // Base recipe.game.args ("-fullscreen") suppressed; duplicate "-cef-disable-gpu" deduped.
+        assert_eq!(
+            plan.args,
+            vec!["-no-cef-sandbox", "-cef-disable-gpu", "--extra"]
+        );
+
+        // Whitespace-only override_exe must NOT suppress recipe.game.args or change exe
+        let ws_plan = build_launch_plan(
+            &paths,
+            &recipe,
+            &mock_wine(true, true),
+            &backend,
+            mock_targets(),
+            &RunOptions {
+                override_exe: Some("   ".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ws_plan.exe, "demo.exe");
+        assert_eq!(ws_plan.args, vec!["-fullscreen"]);
+
+        // DLLs listed in process_overrides.dll_overrides must be omitted from WINEDLLOVERRIDES
+        // so Wine consults AppDefaults\<exe>\DllOverrides and HKCU\Software\Wine\DllOverrides.
+        let mut recipe_appdef = base_recipe(SyncMode::Auto, false);
+        recipe_appdef.env.remove("WINEDLLOVERRIDES");
+        recipe_appdef
+            .process_overrides
+            .dll_overrides
+            .insert("Launcher.exe".to_string(), "d3d11=b".to_string());
+        let appdef_plan = build_launch_plan(
+            &paths,
+            &recipe_appdef,
+            &mock_wine(true, true),
+            &backend,
+            mock_targets(),
+            &RunOptions::default(),
+        )
+        .unwrap();
+        let overrides = appdef_plan.env.get("WINEDLLOVERRIDES").unwrap();
+        assert!(!overrides.contains("d3d11="), "overrides: {overrides}");
+        assert!(overrides.contains("dxgi=n,b"), "overrides: {overrides}");
+        assert!(overrides.contains("winemetal=n,b"), "overrides: {overrides}");
     }
 
     #[cfg(unix)]
@@ -869,15 +1053,197 @@ mod tests {
         };
 
         let start = Instant::now();
-        let res = execute_launch_plan(&plan).expect("execute should return timed_out result");
+        let res = execute_launch_plan(&plan, Arc::new(AtomicBool::new(false)))
+            .expect("execute should return timed_out result");
         let elapsed = start.elapsed();
 
         assert!(res.timed_out);
+        assert!(!res.interrupted);
         assert_eq!(res.exit_code, 124);
         assert!(
             elapsed < Duration::from_secs(6),
             "expected prompt timeout teardown, took {elapsed:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_flag_interrupts_child_without_hanging_on_inherited_pipes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let fake_wine = tmp.path().join("fake_wine_sig.sh");
+        let fake_srv = tmp.path().join("fake_wineserver_sig.sh");
+        let pid_file = tmp.path().join("bg.pid");
+
+        fs::write(
+            &fake_wine,
+            format!(
+                "#!/bin/sh\n(sleep 30 & echo $! > '{}')\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &fake_srv,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"-k\" ] && [ -f '{}' ]; then kill $(cat '{}') 2>/dev/null || true; fi\n",
+                pid_file.display(),
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        for script in [&fake_wine, &fake_srv] {
+            let mut perms = fs::metadata(script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(script, perms).unwrap();
+        }
+
+        let plan = LaunchPlan {
+            wine_bin: fake_wine,
+            wineserver_bin: fake_srv,
+            exe: "ignored".to_string(),
+            args: Vec::new(),
+            workdir: None,
+            prefix_dir: tmp.path().to_path_buf(),
+            log_file: tmp.path().join("signal.log"),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            prefix_mode: PrefixMode::Exclusive,
+            timeout: Some(Duration::from_secs(30)),
+            stream_stderr: false,
+        };
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let trigger_flag = Arc::clone(&flag);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(250));
+            trigger_flag.store(true, Ordering::SeqCst);
+        });
+
+        let start = Instant::now();
+        let res = execute_launch_plan(&plan, flag).expect("signal teardown");
+        let elapsed = start.elapsed();
+        trigger.join().unwrap();
+
+        assert!(res.interrupted);
+        assert!(!res.timed_out);
+        assert_eq!(res.exit_code, 130);
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "expected prompt signal teardown, took {elapsed:?}"
+        );
+
+        // Background child recorded in bg.pid must be dead after teardown
+        if let Ok(pid_str) = fs::read_to_string(&pid_file) {
+            let pid = pid_str.trim();
+            if !pid.is_empty() {
+                let alive = Command::new("/bin/kill")
+                    .args(["-0", pid])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                assert!(!alive, "background child pid {pid} should have been killed");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_mode_on_interrupt_runs_wineserver_wait_not_kill() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let fake_wine = tmp.path().join("wine_wait.sh");
+        let fake_srv = tmp.path().join("srv_wait.sh");
+        let srv_flag = tmp.path().join("srv_flag.txt");
+
+        fs::write(&fake_wine, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::write(
+            &fake_srv,
+            format!("#!/bin/sh\necho \"$1\" > '{}'\nexit 0\n", srv_flag.display()),
+        )
+        .unwrap();
+        for s in [&fake_wine, &fake_srv] {
+            let mut perms = fs::metadata(s).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(s, perms).unwrap();
+        }
+
+        let plan = LaunchPlan {
+            wine_bin: fake_wine,
+            wineserver_bin: fake_srv,
+            exe: "ignored".to_string(),
+            args: Vec::new(),
+            workdir: None,
+            prefix_dir: tmp.path().to_path_buf(),
+            log_file: tmp.path().join("shared_sig.log"),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            prefix_mode: PrefixMode::Shared,
+            timeout: Some(Duration::from_secs(30)),
+            stream_stderr: false,
+        };
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let tf = Arc::clone(&flag);
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            tf.store(true, Ordering::SeqCst);
+        });
+
+        let res = execute_launch_plan(&plan, flag).unwrap();
+        t.join().unwrap();
+        assert!(res.interrupted);
+        assert_eq!(res.exit_code, 130);
+        assert_eq!(fs::read_to_string(&srv_flag).unwrap().trim(), "-w");
+
+        // Pre-set signal flag returns interrupted immediately without spawning child
+        let pre = Arc::new(AtomicBool::new(true));
+        let pre_res = execute_launch_plan(&plan, pre).unwrap();
+        assert!(pre_res.interrupted);
+        assert_eq!(pre_res.exit_code, 130);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_mode_wait_timeout_never_invokes_wineserver_kill() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let fake_srv = tmp.path().join("srv_hang.sh");
+        let calls_log = tmp.path().join("srv_calls.log");
+
+        fs::write(
+            &fake_srv,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nif [ \"$1\" = \"-w\" ]; then exec sleep 30; fi\nexit 0\n",
+                calls_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_srv).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_srv, perms).unwrap();
+
+        let start = Instant::now();
+        let err = wait_wineserver_with_timeout(
+            &fake_srv,
+            &[],
+            &[],
+            Duration::from_millis(1200),
+        )
+        .expect_err("wait should time out");
+        let elapsed = start.elapsed();
+
+        assert!(err.to_string().contains("timed out"), "err: {err}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "expected prompt waiter kill, took {elapsed:?}"
+        );
+        let calls = fs::read_to_string(&calls_log).unwrap();
+        assert!(calls.contains("-w"), "calls: {calls}");
+        assert!(!calls.contains("-k"), "shared waiter MUST NEVER invoke -k: {calls}");
     }
 
     #[test]
@@ -933,8 +1299,10 @@ mod tests {
             stream_stderr: false,
         };
 
-        let res = execute_launch_plan(&plan).expect("run shared mode");
+        let res = execute_launch_plan(&plan, Arc::new(AtomicBool::new(false)))
+            .expect("run shared mode");
         assert!(!res.timed_out);
+        assert!(!res.interrupted);
         assert_eq!(res.exit_code, 7);
         assert_eq!(
             fs::read_to_string(&srv_flag).unwrap().trim(),
