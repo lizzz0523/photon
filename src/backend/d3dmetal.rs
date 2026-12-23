@@ -20,6 +20,13 @@ impl D3dMetalBackend {
         Self { engine }
     }
 
+    fn wine_unix_dir(&self) -> Option<std::path::PathBuf> {
+        self.engine
+            .wine_x64_dir
+            .parent()
+            .map(|p| p.join("x86_64-unix"))
+    }
+
     fn ensure_external_available(&self) -> Result<()> {
         if !self.engine.external_dir.is_dir() {
             return Err(PhotonError::CommandFailed {
@@ -141,6 +148,32 @@ impl GraphicsBackend for D3dMetalBackend {
             lines.push(format!("{dll}={len}"));
         }
 
+        let unix_dir = self.wine_unix_dir().filter(|p| p.is_dir());
+        lines.push(format!("x86_64_unix_present={}", unix_dir.is_some()));
+        if let Some(dir) = unix_dir
+            && let Ok(entries) = fs::read_dir(dir)
+        {
+            let mut so_names: Vec<String> = entries
+                .filter_map(std::result::Result::ok)
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if Path::new(&name)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("so"))
+                    {
+                        Some(name)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            so_names.sort();
+            for so in so_names {
+                lines.push(format!("unix:{so}"));
+            }
+        }
+
         Ok(lines.join("\n"))
     }
 
@@ -209,6 +242,62 @@ impl GraphicsBackend for D3dMetalBackend {
                 });
             }
             replace_with_symlink(&src_file, &win64_dst.join(dll), true)?;
+        }
+
+        // Mount x86_64-unix/*.so symlinks so D3DMetal's builtin PE DLLs can complete __wine_unix_call.
+        let unix64_dst = overlay_wine_root.join("lib/wine/x86_64-unix");
+        if fs::symlink_metadata(&unix64_dst).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(PhotonError::UnsafePath(format!(
+                "refusing to write into symlinked directory: {}",
+                unix64_dst.display()
+            )));
+        }
+        fs::create_dir_all(&unix64_dst).map_err(|source| PhotonError::Io {
+            path: unix64_dst.clone(),
+            source,
+        })?;
+        if let Some(unix_src) = self.wine_unix_dir().filter(|p| p.is_dir()) {
+            for entry in fs::read_dir(&unix_src).map_err(|source| PhotonError::Io {
+                path: unix_src.clone(),
+                source,
+            })? {
+                let entry = entry.map_err(|source| PhotonError::Io {
+                    path: unix_src.clone(),
+                    source,
+                })?;
+                let src_path = entry.path();
+                if src_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("so"))
+                {
+                    if !src_path.is_file() {
+                        return Err(PhotonError::CommandFailed {
+                            cmd: format!("d3dmetal:{}", self.engine.id),
+                            details: format!(
+                                "missing or dangling external unix library: {}",
+                                src_path.display()
+                            ),
+                        });
+                    }
+                    replace_with_symlink(&src_path, &unix64_dst.join(entry.file_name()), true)?;
+                }
+            }
+        } else {
+            let shared_dylib = self.engine.external_dir.join("libd3dshared.dylib");
+            if !shared_dylib.is_file() {
+                return Err(PhotonError::CommandFailed {
+                    cmd: format!("d3dmetal:{}", self.engine.id),
+                    details: format!("missing external libd3dshared.dylib: {}", shared_dylib.display()),
+                });
+            }
+            for dll in &self.engine.dll_files {
+                let stem = Path::new(dll)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(dll);
+                replace_with_symlink(&shared_dylib, &unix64_dst.join(format!("{stem}.so")), true)?;
+            }
         }
 
         Ok(())
@@ -335,12 +424,54 @@ mod tests {
 
         let overlay = TempDir::new().unwrap();
         fs::create_dir_all(overlay.path().join("lib/wine/x86_64-windows")).unwrap();
+        fs::create_dir_all(overlay.path().join("lib/wine/x86_64-unix")).unwrap();
         fs::write(
             overlay.path().join("lib/wine/x86_64-windows/d3d11.dll"),
             b"orig-overlay-d3d11",
         )
         .unwrap();
+        fs::write(
+            overlay.path().join("lib/wine/x86_64-unix/d3d12.so"),
+            b"orig-overlay-d3d12-so",
+        )
+        .unwrap();
+
+        // Fallback path when x86_64-unix/ is absent in GPTK tree links directly to libd3dshared.dylib.
+        assert!(backend.stamp().unwrap().contains("x86_64_unix_present=false"));
         backend.install_to_overlay(overlay.path()).unwrap();
+        assert_eq!(
+            fs::read_link(overlay.path().join("lib/wine/x86_64-unix/d3d12.so")).unwrap(),
+            engine.external_dir.join("libd3dshared.dylib")
+        );
+        assert_eq!(
+            fs::read(overlay.path().join("lib/wine/x86_64-unix/d3d12.so.bak")).unwrap(),
+            b"orig-overlay-d3d12-so"
+        );
+
+        // When x86_64-unix/ IS present (GPTK 3.0 layout), links each *.so entry directly and updates stamp.
+        let unix_src = gptk_tmp.path().join("redist/lib/wine/x86_64-unix");
+        fs::create_dir_all(&unix_src).unwrap();
+        for so in ["d3d12.so", "d3d11.so", "dxgi.so"] {
+            std::os::unix::fs::symlink(
+                "../../external/libd3dshared.dylib",
+                unix_src.join(so),
+            )
+            .unwrap();
+        }
+        let stamp_with_unix = backend.stamp().unwrap();
+        assert!(stamp_with_unix.contains("x86_64_unix_present=true"));
+        assert!(stamp_with_unix.contains("unix:d3d12.so"));
+        backend.install_to_overlay(overlay.path()).unwrap();
+        for so in ["d3d12.so", "d3d11.so", "dxgi.so"] {
+            assert_eq!(
+                fs::read_link(overlay.path().join("lib/wine/x86_64-unix").join(so)).unwrap(),
+                unix_src.join(so)
+            );
+            assert_eq!(
+                fs::read(overlay.path().join("lib/wine/x86_64-unix").join(so)).unwrap(),
+                b"orig-dylib"
+            );
+        }
 
         let fw_link = overlay.path().join("lib/external/D3DMetal.framework");
         let dylib_link = overlay.path().join("lib/external/libd3dshared.dylib");
