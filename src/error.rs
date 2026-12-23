@@ -61,6 +61,24 @@ pub enum PhotonError {
     #[error("invalid recipe: {0}")]
     InvalidRecipe(String),
 
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
+    #[error("invalid engine bundle: {0}")]
+    InvalidEngineBundle(String),
+
+    #[error("unsafe path rejected: {0}")]
+    UnsafePath(String),
+
+    #[error("prefix mismatch: {0}")]
+    PrefixMismatch(String),
+
+    #[error("base prefix for wine '{wine_id}' is not initialized; run `photon init <recipe>` first")]
+    BasePrefixNotReady { wine_id: String },
+
+    #[error("corrupt or missing manifest: {0}")]
+    CorruptManifest(String),
+
     #[error("could not resolve home directory (set PHOTON_HOME or HOME)")]
     MissingHomeDir,
 

@@ -23,7 +23,7 @@ use crate::engine::{
 use crate::error::{PhotonError, Result};
 use crate::paths::PhotonPaths;
 use crate::prefix::registry::ensure_crash_dialog_disabled;
-use crate::recipe::{GraphicsBackendKind, PrefixArch, Recipe, validate_game_id};
+use crate::recipe::{PrefixArch, Recipe, validate_game_id};
 
 pub const PREFIX_MANIFEST: &str = "prefix.toml";
 const BASE_READY_MARKER: &str = ".photon-base-ready";
@@ -452,11 +452,7 @@ pub fn ensure_base_prefix(
 }
 
 fn check_prefix_metadata_match(existing: &PrefixMetadata, recipe: &Recipe) -> Result<()> {
-    let expected_backend = match recipe.graphics.backend {
-        GraphicsBackendKind::Dxmt => "dxmt",
-        GraphicsBackendKind::D3dmetal => "d3dmetal",
-        GraphicsBackendKind::Builtin => "builtin",
-    };
+    let expected_backend = recipe.graphics.backend.as_str();
 
     let mut diffs = Vec::new();
     if existing.wine_id != recipe.engine.wine {
@@ -472,38 +468,67 @@ fn check_prefix_metadata_match(existing: &PrefixMetadata, recipe: &Recipe) -> Re
         ));
     }
     if existing.backend_version != recipe.graphics.version {
-        diffs.push(format!(
-            "backend_version ({:?} != {:?})",
-            existing.backend_version, recipe.graphics.version
-        ));
+        let have = existing.backend_version.as_deref().unwrap_or("(none)");
+        let want = recipe.graphics.version.as_deref().unwrap_or("(none)");
+        diffs.push(format!("backend_version ({have} != {want})"));
     }
     if existing.arch != recipe.prefix.arch {
         diffs.push(format!(
-            "arch ({:?} != {:?})",
-            existing.arch, recipe.prefix.arch
+            "arch ({} != {})",
+            existing.arch.as_str(),
+            recipe.prefix.arch.as_str()
         ));
     }
 
     if diffs.is_empty() {
         Ok(())
     } else {
-        Err(PhotonError::InvalidRecipe(format!(
-            "existing prefix '{}' differs from recipe on [{}]; run `photon prefix reset {}` to rebuild it",
+        Err(PhotonError::PrefixMismatch(format!(
+            "existing prefix '{}' differs from recipe on [{}]; run `photon init {} --recreate` to rebuild from the updated recipe (preserves snapshots/) or `photon prefix rm {}` to remove it",
             recipe.game.id,
             diffs.join(", "),
+            recipe.game.id,
             recipe.game.id
         )))
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InitOptions {
+    pub skip_deps: bool,
+    pub recreate: bool,
+}
+
 pub fn init_recipe_prefix(paths: &PhotonPaths, recipe: &Recipe) -> Result<InitSummary> {
-    init_recipe_prefix_with_deps(paths, recipe, true)
+    init_recipe_prefix_with_options(
+        paths,
+        recipe,
+        InitOptions {
+            skip_deps: true,
+            recreate: false,
+        },
+    )
 }
 
 pub fn init_recipe_prefix_with_deps(
     paths: &PhotonPaths,
     recipe: &Recipe,
     skip_deps: bool,
+) -> Result<InitSummary> {
+    init_recipe_prefix_with_options(
+        paths,
+        recipe,
+        InitOptions {
+            skip_deps,
+            recreate: false,
+        },
+    )
+}
+
+pub fn init_recipe_prefix_with_options(
+    paths: &PhotonPaths,
+    recipe: &Recipe,
+    opts: InitOptions,
 ) -> Result<InitSummary> {
     recipe.validate()?;
     paths.ensure_dirs()?;
@@ -523,11 +548,11 @@ pub fn init_recipe_prefix_with_deps(
         source,
     })?;
 
-    let mut meta = if pfx_dir.is_dir() {
+    let mut meta = if pfx_dir.is_dir() && !opts.recreate {
         if !manifest_path.is_file() {
-            return Err(PhotonError::InvalidRecipe(format!(
-                "existing prefix '{}' is missing {}; run `photon prefix rm {}` to clean it up before re-initializing",
-                recipe.game.id, PREFIX_MANIFEST, recipe.game.id
+            return Err(PhotonError::CorruptManifest(format!(
+                "existing prefix '{}' is missing {}; run `photon init {} --recreate` to rebuild from the recipe or `photon prefix rm {}` to clean it up",
+                recipe.game.id, PREFIX_MANIFEST, recipe.game.id, recipe.game.id
             )));
         }
         let existing: PrefixMetadata = read_toml_file(&manifest_path)?;
@@ -535,27 +560,9 @@ pub fn init_recipe_prefix_with_deps(
         backend.install_to_prefix(&pfx_dir, recipe.prefix.arch)?;
         existing
     } else {
-        let staging_pfx = unique_staging_path(&game_dir, "pfx");
+        let staging_pfx = unique_staging_path(&game_dir, "pfx-init");
+        let staging_manifest = unique_staging_path(&game_dir, "prefix-toml-init");
         cow_clone_dir(&base_prefix, &staging_pfx)?;
-
-        let init_res = (|| -> Result<()> {
-            make_writable_no_follow(&staging_pfx)?;
-            backend.install_to_prefix(&staging_pfx, recipe.prefix.arch)?;
-            Ok(())
-        })();
-
-        if let Err(err) = init_res {
-            let _ = remove_dir_force(&staging_pfx);
-            return Err(err);
-        }
-
-        fs::rename(&staging_pfx, &pfx_dir).map_err(|source| {
-            let _ = remove_dir_force(&staging_pfx);
-            PhotonError::Io {
-                path: pfx_dir.clone(),
-                source,
-            }
-        })?;
 
         let new_meta = PrefixMetadata {
             game_id: recipe.game.id.clone(),
@@ -568,9 +575,67 @@ pub fn init_recipe_prefix_with_deps(
             managed_global_dll_overrides: Vec::new(),
             installed_deps: Vec::new(),
         };
-        if let Err(err) = write_toml_file(&manifest_path, &new_meta) {
-            let _ = remove_dir_force(&pfx_dir);
+
+        let init_res = (|| -> Result<()> {
+            make_writable_no_follow(&staging_pfx)?;
+            backend.install_to_prefix(&staging_pfx, recipe.prefix.arch)?;
+            write_toml_file(&staging_manifest, &new_meta)?;
+            Ok(())
+        })();
+
+        if let Err(err) = init_res {
+            let _ = remove_dir_force(&staging_pfx);
+            let _ = fs::remove_file(&staging_manifest);
             return Err(err);
+        }
+
+        let backup_dir = if fs::symlink_metadata(&pfx_dir).is_ok() {
+            let bak = unique_staging_path(&game_dir, "pfx-old");
+            fs::rename(&pfx_dir, &bak).map_err(|source| {
+                let _ = remove_dir_force(&staging_pfx);
+                let _ = fs::remove_file(&staging_manifest);
+                PhotonError::Io {
+                    path: pfx_dir.clone(),
+                    source,
+                }
+            })?;
+            Some(bak)
+        } else {
+            None
+        };
+
+        if let Err(source) = fs::rename(&staging_pfx, &pfx_dir) {
+            if let Some(ref bak) = backup_dir
+                && let Err(rb_err) = fs::rename(bak, &pfx_dir)
+            {
+                error!(backup = %bak.display(), error = %rb_err, "failed to roll back prefix backup after init rename failure");
+            }
+            let _ = remove_dir_force(&staging_pfx);
+            let _ = fs::remove_file(&staging_manifest);
+            return Err(PhotonError::Io {
+                path: pfx_dir,
+                source,
+            });
+        }
+
+        if let Err(source) = fs::rename(&staging_manifest, &manifest_path) {
+            let failed = unique_staging_path(&game_dir, "pfx-init-failed");
+            let _ = fs::rename(&pfx_dir, &failed);
+            if let Some(ref bak) = backup_dir
+                && let Err(rb_err) = fs::rename(bak, &pfx_dir)
+            {
+                error!(backup = %bak.display(), error = %rb_err, "failed to roll back prefix backup after init manifest rename failure");
+            }
+            let _ = remove_dir_force(&failed);
+            let _ = fs::remove_file(&staging_manifest);
+            return Err(PhotonError::Io {
+                path: manifest_path,
+                source,
+            });
+        }
+
+        if let Some(bak) = backup_dir {
+            let _ = remove_dir_force(&bak);
         }
         new_meta
     };
@@ -597,7 +662,7 @@ pub fn init_recipe_prefix_with_deps(
         }
     }
 
-    if !skip_deps && !recipe.prefix.deps.is_empty() {
+    if !opts.skip_deps && !recipe.prefix.deps.is_empty() {
         deps::install_deps(
             paths,
             &overlay,
@@ -631,6 +696,11 @@ pub fn reset_prefix(paths: &PhotonPaths, game_id: &str) -> Result<PathBuf> {
     let game_dir = paths.game_prefix_dir(game_id);
     let manifest_path = game_dir.join(PREFIX_MANIFEST);
     if !manifest_path.is_file() {
+        if game_dir.join("pfx").is_dir() {
+            return Err(PhotonError::CorruptManifest(format!(
+                "existing prefix '{game_id}' is missing {PREFIX_MANIFEST}; run `photon init {game_id} --recreate` to rebuild or `photon prefix rm {game_id}` to clean it up"
+            )));
+        }
         return Err(PhotonError::PrefixNotFound(game_id.to_string()));
     }
 
@@ -638,9 +708,8 @@ pub fn reset_prefix(paths: &PhotonPaths, game_id: &str) -> Result<PathBuf> {
     validate_engine_id(&meta.wine_id)?;
     let base_prefix = paths.base_prefixes_dir().join(&meta.wine_id);
     if !base_prefix_is_ready(&base_prefix, meta.headless_safe) {
-        return Err(PhotonError::EngineNotFound {
-            kind: "base_prefix".to_string(),
-            id: meta.wine_id,
+        return Err(PhotonError::BasePrefixNotReady {
+            wine_id: meta.wine_id,
         });
     }
 
@@ -649,7 +718,7 @@ pub fn reset_prefix(paths: &PhotonPaths, game_id: &str) -> Result<PathBuf> {
         "builtin" => Box::new(crate::backend::builtin::BuiltinBackend),
         "dxmt" => {
             let ver = meta.backend_version.as_deref().ok_or_else(|| {
-                PhotonError::InvalidRecipe(format!(
+                PhotonError::CorruptManifest(format!(
                     "prefix '{game_id}' specifies backend=dxmt without backend_version"
                 ))
             })?;
@@ -661,7 +730,7 @@ pub fn reset_prefix(paths: &PhotonPaths, game_id: &str) -> Result<PathBuf> {
         }
         "d3dmetal" => {
             let ver = meta.backend_version.as_deref().ok_or_else(|| {
-                PhotonError::InvalidRecipe(format!(
+                PhotonError::CorruptManifest(format!(
                     "prefix '{game_id}' specifies backend=d3dmetal without backend_version"
                 ))
             })?;
@@ -671,7 +740,7 @@ pub fn reset_prefix(paths: &PhotonPaths, game_id: &str) -> Result<PathBuf> {
             ))
         }
         other => {
-            return Err(PhotonError::InvalidRecipe(format!(
+            return Err(PhotonError::CorruptManifest(format!(
                 "unknown backend '{other}' in prefix manifest for '{game_id}'"
             )));
         }
@@ -759,8 +828,8 @@ mod tests {
     use super::*;
     use crate::engine::{ENGINE_MANIFEST, EngineKind, WineEngine};
     use crate::recipe::{
-        EngineConfig, GameConfig, GraphicsConfig, PrefixConfig, PrefixMode, SCHEMA_VERSION,
-        SyncMode,
+        EngineConfig, GameConfig, GraphicsBackendKind, GraphicsConfig, PrefixConfig, PrefixMode,
+        SCHEMA_VERSION, SyncMode,
     };
     use tempfile::TempDir;
 
@@ -894,7 +963,7 @@ mod tests {
         write_toml_file(&game_dir.join(PREFIX_MANIFEST), &bad_meta).unwrap();
 
         let err = reset_prefix(&paths, "dxmt-demo").expect_err("missing backend_version");
-        assert!(matches!(err, PhotonError::InvalidRecipe(_)));
+        assert!(matches!(err, PhotonError::CorruptManifest(_)));
         assert_eq!(fs::read(pfx.join("save.dat")).unwrap(), b"keep-me");
     }
 
@@ -923,7 +992,7 @@ mod tests {
         assert_eq!(first.prefix_dir, second.prefix_dir);
         assert_eq!(fs::read(&save_marker).unwrap(), b"player-progress-123");
 
-        // Changing wine_id or arch must fail with drift error instructing prefix reset
+        // Changing wine_id or arch must fail with PrefixMismatch instructing init --recreate
         let drifted_wine = seed_recipe(
             "save-test",
             "other-wine",
@@ -932,7 +1001,7 @@ mod tests {
             PrefixArch::Win64,
         );
         let err = init_recipe_prefix(&paths, &drifted_wine).expect_err("wine drift");
-        assert!(matches!(err, PhotonError::InvalidRecipe(ref m) if m.contains("photon prefix reset")));
+        assert!(matches!(err, PhotonError::PrefixMismatch(ref m) if m.contains("photon init save-test --recreate")));
 
         let drifted_arch = seed_recipe(
             "save-test",
@@ -942,7 +1011,7 @@ mod tests {
             PrefixArch::Wow64,
         );
         let err = init_recipe_prefix(&paths, &drifted_arch).expect_err("arch drift");
-        assert!(matches!(err, PhotonError::InvalidRecipe(ref m) if m.contains("photon prefix reset")));
+        assert!(matches!(err, PhotonError::PrefixMismatch(ref m) if m.contains("photon init save-test --recreate")));
 
         // Backend & backend_version drift detection via check_prefix_metadata_match
         let existing_meta: PrefixMetadata =
@@ -956,7 +1025,7 @@ mod tests {
         );
         let err = check_prefix_metadata_match(&existing_meta, &drifted_backend)
             .expect_err("backend drift");
-        assert!(matches!(err, PhotonError::InvalidRecipe(ref m) if m.contains("backend")));
+        assert!(matches!(err, PhotonError::PrefixMismatch(ref m) if m.contains("backend")));
 
         let dxmt_meta = PrefixMetadata {
             backend: "dxmt".to_string(),
@@ -965,12 +1034,59 @@ mod tests {
         };
         let err = check_prefix_metadata_match(&dxmt_meta, &drifted_backend)
             .expect_err("backend_version drift");
-        assert!(matches!(err, PhotonError::InvalidRecipe(ref m) if m.contains("backend_version")));
+        assert!(matches!(err, PhotonError::PrefixMismatch(ref m) if m.contains("backend_version")));
 
-        // Missing prefix.toml on existing pfx dir must error cleanly
+        // Seed snapshot + installed_deps, verify recreate: true rebuilds & preserves snapshots/
+        let snap_marker = paths
+            .game_snapshots_dir("save-test")
+            .join("clean/snapshot.toml");
+        fs::create_dir_all(snap_marker.parent().unwrap()).unwrap();
+        fs::write(&snap_marker, b"keep-snapshot").unwrap();
+        let mut with_deps = existing_meta.clone();
+        with_deps.installed_deps.push("vcrun2019".to_string());
+        write_toml_file(&paths.game_prefix_dir("save-test").join(PREFIX_MANIFEST), &with_deps).unwrap();
+
+        let recreated = init_recipe_prefix_with_options(
+            &paths,
+            &drifted_wine,
+            InitOptions {
+                skip_deps: true,
+                recreate: true,
+            },
+        )
+        .expect("recreate should succeed");
+        assert_eq!(recreated.wine_id, "other-wine");
+        assert!(!save_marker.exists(), "recreated prefix must be fresh from base");
+        assert_eq!(fs::read(&snap_marker).unwrap(), b"keep-snapshot");
+        let after_meta: PrefixMetadata =
+            read_toml_file(&paths.game_prefix_dir("save-test").join(PREFIX_MANIFEST)).unwrap();
+        assert_eq!(after_meta.wine_id, "other-wine");
+        assert!(after_meta.installed_deps.is_empty());
+
+        // Failed backend install during recreate: true leaves existing pfx & prefix.toml intact
+        fs::write(&save_marker, b"must-survive").unwrap();
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &drifted_backend,
+            InitOptions {
+                skip_deps: true,
+                recreate: true,
+            },
+        )
+        .expect_err("missing dxmt must fail recreate");
+        assert!(matches!(err, PhotonError::EngineNotFound { .. }));
+        assert_eq!(fs::read(&save_marker).unwrap(), b"must-survive");
+        let intact_meta: PrefixMetadata =
+            read_toml_file(&paths.game_prefix_dir("save-test").join(PREFIX_MANIFEST)).unwrap();
+        assert_eq!(intact_meta.wine_id, "other-wine");
+
+        // Missing prefix.toml on existing pfx dir must error cleanly with CorruptManifest
         fs::remove_file(paths.game_prefix_dir("save-test").join(PREFIX_MANIFEST)).unwrap();
-        let err = init_recipe_prefix(&paths, &recipe).expect_err("missing prefix.toml");
-        assert!(matches!(err, PhotonError::InvalidRecipe(ref m) if m.contains("photon prefix rm")));
+        let err = init_recipe_prefix(&paths, &drifted_wine).expect_err("missing prefix.toml");
+        assert!(matches!(err, PhotonError::CorruptManifest(ref m) if m.contains("photon init save-test --recreate")));
+        // reset_prefix on missing prefix.toml with existing pfx/ also returns CorruptManifest
+        let reset_err = reset_prefix(&paths, "save-test").expect_err("reset missing prefix.toml");
+        assert!(matches!(reset_err, PhotonError::CorruptManifest(ref m) if m.contains("photon init save-test --recreate")));
     }
 
     #[test]

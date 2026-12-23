@@ -106,6 +106,7 @@ pub struct ApplyResult {
     pub id: String,
     pub output_path: PathBuf,
     pub sha256: String,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -447,7 +448,7 @@ pub fn sync_index(paths: &PhotonPaths, source: &str, use_proxy: bool) -> Result<
 pub fn load_cached_index(paths: &PhotonPaths) -> Result<(String, RecipeIndex)> {
     let index_path = paths.community_index_file();
     if !index_path.is_file() {
-        return Err(PhotonError::InvalidRecipe(
+        return Err(PhotonError::InvalidInput(
             "community recipe index not synced yet; run `photon recipe sync` first".to_string(),
         ));
     }
@@ -513,11 +514,11 @@ pub fn apply_recipe(
         .entries
         .iter()
         .find(|e| e.id == id)
-        .ok_or_else(|| PhotonError::InvalidRecipe(format!("recipe '{id}' not found in index")))?;
+        .ok_or_else(|| PhotonError::InvalidInput(format!("recipe '{id}' not found in index")))?;
 
     let output_path = paths.recipes_dir().join(format!("{id}.toml"));
     if fs::symlink_metadata(&output_path).is_ok() && !force {
-        return Err(PhotonError::InvalidRecipe(format!(
+        return Err(PhotonError::InvalidInput(format!(
             "local recipe already exists at {} (pass --force to overwrite)",
             output_path.display()
         )));
@@ -548,10 +549,25 @@ pub fn apply_recipe(
         .map_err(|e| PhotonError::InvalidRecipe(format!("failed encoding recipe: {e}")))?;
     atomic_write_bytes(&output_path, encoded.as_bytes())?;
 
+    let mut warnings = Vec::new();
+    if !game_dir.is_dir() {
+        warnings.push(format!(
+            "game directory does not exist yet: {} (create or extract game files here before running)",
+            game_dir.display()
+        ));
+    } else if !Path::new(&recipe.game.exe).is_file() {
+        warnings.push(format!(
+            "resolved executable not found: {} (verify --game-dir or edit exe in {})",
+            recipe.game.exe,
+            output_path.display()
+        ));
+    }
+
     Ok(ApplyResult {
         id: id.to_string(),
         output_path,
         sha256: actual_sha256,
+        warnings,
     })
 }
 
@@ -647,16 +663,42 @@ pub fn validate_recipes_repo(repo_dir: &Path) -> Result<RepoValidationReport> {
             PhotonError::InvalidRecipe(format!("'{}' is not valid UTF-8: {e}", entry.path))
         })?;
         let tmpl = RecipeTemplate::parse_toml(text)?;
-        if tmpl.meta.id != entry.id
-            || tmpl.meta.name != entry.name
-            || tmpl.meta.category != entry.category
-            || tmpl.engine.wine != entry.wine
-            || tmpl.graphics.backend != entry.backend
-            || tmpl.prefix.arch != entry.arch
-        {
+        let mut mismatches = Vec::new();
+        if tmpl.meta.id != entry.id {
+            mismatches.push(format!("id ({} != {})", tmpl.meta.id, entry.id));
+        }
+        if tmpl.meta.name != entry.name {
+            mismatches.push(format!("name ({} != {})", tmpl.meta.name, entry.name));
+        }
+        if tmpl.meta.category != entry.category {
+            mismatches.push(format!(
+                "category ({} != {})",
+                tmpl.meta.category.as_str(),
+                entry.category.as_str()
+            ));
+        }
+        if tmpl.engine.wine != entry.wine {
+            mismatches.push(format!("wine ({} != {})", tmpl.engine.wine, entry.wine));
+        }
+        if tmpl.graphics.backend != entry.backend {
+            mismatches.push(format!(
+                "backend ({} != {})",
+                tmpl.graphics.backend.as_str(),
+                entry.backend.as_str()
+            ));
+        }
+        if tmpl.prefix.arch != entry.arch {
+            mismatches.push(format!(
+                "arch ({} != {})",
+                tmpl.prefix.arch.as_str(),
+                entry.arch.as_str()
+            ));
+        }
+        if !mismatches.is_empty() {
             return Err(PhotonError::InvalidRecipe(format!(
-                "index metadata mismatch for '{}'",
-                entry.id
+                "index metadata mismatch for '{}': {}",
+                entry.id,
+                mismatches.join(", ")
             )));
         }
         validated_ids.push(entry.id.clone());

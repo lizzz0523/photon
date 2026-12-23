@@ -330,7 +330,7 @@ pub fn check_engines(paths: &PhotonPaths) -> CheckItem {
             name: "engines",
             status: CheckStatus::Warn,
             detail: format!(
-                "no engines registered yet (0 wine, 0 dxmt, 0 d3dmetal under {})",
+                "no engines registered yet (0 wine, 0 dxmt, 0 d3dmetal under {}); run `photon engine available` or `photon engine install wine sikarugir-10.0_8`",
                 paths.engines_dir().display()
             ),
         };

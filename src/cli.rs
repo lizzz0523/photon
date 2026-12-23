@@ -24,9 +24,10 @@ use crate::prefix::snapshot::{
     create_snapshot, list_snapshots, remove_snapshot, restore_snapshot,
 };
 use crate::prefix::{
-    PREFIX_MANIFEST, PrefixMetadata, init_recipe_prefix_with_deps, remove_prefix, reset_prefix,
+    InitOptions, PREFIX_MANIFEST, PrefixMetadata, init_recipe_prefix_with_options, remove_prefix,
+    reset_prefix,
 };
-use crate::recipe::{GraphicsBackendKind, Recipe, validate_game_id};
+use crate::recipe::{GraphicsBackendKind, Recipe, validate_game_id, validate_id};
 use crate::runner::{RunOptions, run_recipe};
 use crate::tui::run_tui;
 
@@ -52,7 +53,7 @@ pub enum Commands {
     /// Check host environment (Rosetta 2, APFS CoW, registered engines)
     Doctor,
 
-    /// Recipe inspection and validation commands
+    /// Manage, sync, search, apply, and validate recipes
     Recipe {
         #[command(subcommand)]
         command: RecipeCommands,
@@ -66,29 +67,39 @@ pub enum Commands {
 
     /// Initialize prefix and runtime overlay for a recipe
     Init {
-        /// Path to game.toml file or local recipe <game_id>
+        /// Recipe game ID (from config/recipes/<id>.toml) or path to game.toml
         recipe: PathBuf,
         /// Skip installing [prefix].deps via winetricks
         #[arg(long)]
         skip_deps: bool,
+        /// Rebuild existing prefix from the current recipe (preserves snapshots/)
+        #[arg(long)]
+        recreate: bool,
     },
 
     /// Launch a game from a recipe
     Run {
-        /// Path to game.toml file or local recipe <game_id>
+        /// Recipe game ID (from config/recipes/<id>.toml) or path to game.toml
         recipe: PathBuf,
+        /// Force-enable Apple Metal Performance HUD
         #[arg(long, conflicts_with = "no_hud")]
         hud: bool,
+        /// Force-disable Apple Metal Performance HUD
         #[arg(long, conflicts_with = "hud")]
         no_hud: bool,
+        /// Presets: dll (+loaddll,err+module), err, audio, all — or raw WINEDEBUG spec
         #[arg(long)]
         debug: Option<String>,
+        /// Print the resolved launch plan without modifying disk or launching Wine
         #[arg(long)]
         dry_run: bool,
+        /// Timeout in seconds (exits with code 124 on timeout)
         #[arg(long)]
         timeout: Option<u64>,
+        /// Launch an alternate executable inside the recipe's prefix (e.g. Steam %command%)
         #[arg(long)]
         override_exe: Option<String>,
+        /// Extra arguments appended to the launched executable (after `--`)
         #[arg(last = true)]
         extra_args: Vec<String>,
     },
@@ -113,53 +124,72 @@ pub enum Commands {
 pub enum RecipeCommands {
     /// Validate a game.toml v1 recipe
     Validate {
-        /// Path to game.toml file or local recipe <game_id>
+        /// Recipe game ID (from config/recipes/<id>.toml) or path to game.toml
         recipe: PathBuf,
     },
     /// List locally applied recipes in config/recipes/
     List,
     /// Sync the community recipe index into cache/community/
     Sync {
+        /// Base HTTPS URL or local recipes repository directory
         #[arg(long, default_value = DEFAULT_RECIPES_SOURCE)]
         source: String,
+        /// Bypass HTTP/SOCKS5 proxy environment variables
         #[arg(long)]
         no_proxy: bool,
     },
     /// Search the cached community recipe index
-    Search { query: Option<String> },
+    Search {
+        /// Optional substring matching id, name, category, or tags
+        query: Option<String>,
+    },
     /// Download, verify SHA256, and bind a community recipe template to a local game directory
     Apply {
+        /// Recipe template ID from index.toml
         id: String,
+        /// Local directory containing the game files
         #[arg(long)]
         game_dir: PathBuf,
+        /// Optional source URL or local repo directory override (does not overwrite cache)
         #[arg(long)]
         source: Option<String>,
+        /// Overwrite an existing local recipe with the same ID
         #[arg(long)]
         force: bool,
+        /// Bypass HTTP/SOCKS5 proxy environment variables
         #[arg(long)]
         no_proxy: bool,
     },
     /// Validate an entire static recipes repository directory
-    ValidateAll { dir: PathBuf },
+    ValidateAll {
+        /// Path to the recipes repository directory containing index.toml
+        dir: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum EngineCommands {
     /// Register a local Wine or DXMT engine
     Register {
+        /// Engine kind to register (wine or dxmt)
         #[arg(value_enum)]
-        kind: EngineKindArg,
+        kind: ManagedEngineKindArg,
+        /// Engine ID to register under
         #[arg(long)]
         id: String,
+        /// Path to the unpacked engine directory
         #[arg(long)]
         path: PathBuf,
     },
     /// Import an external read-only engine reference (e.g. D3DMetal / GPTK; zero binary copy)
     Import {
+        /// External engine kind (d3dmetal)
         #[arg(value_enum)]
         kind: ImportEngineKindArg,
+        /// Engine ID to register under
         #[arg(long)]
         id: String,
+        /// Path to the external Apple GPTK / D3DMetal directory
         #[arg(long)]
         path: PathBuf,
     },
@@ -167,34 +197,46 @@ pub enum EngineCommands {
     List,
     /// List verified catalog entries available for installation
     Available {
+        /// Optional filter (wine or dxmt)
         #[arg(value_enum)]
-        kind: Option<EngineKindArg>,
+        kind: Option<ManagedEngineKindArg>,
     },
     /// Download, verify, and install a Wine or DXMT engine
     Install {
+        /// Engine kind to install (wine or dxmt)
         #[arg(value_enum)]
-        kind: EngineKindArg,
+        kind: ManagedEngineKindArg,
+        /// Catalog engine ID (or custom ID when --url is supplied)
         id: String,
+        /// Override archive URL instead of using the built-in catalog
         #[arg(long)]
         url: Option<String>,
+        /// Expected archive SHA256 checksum (64 hex chars)
         #[arg(long)]
         sha256: Option<String>,
-        #[arg(long, default_value_t = DEFAULT_WORKERS)]
+        /// Parallel download workers (1..=16)
+        #[arg(long, default_value_t = DEFAULT_WORKERS, value_parser = parse_workers)]
         workers: usize,
+        /// Bypass HTTP/SOCKS5 proxy environment variables
         #[arg(long)]
         no_proxy: bool,
     },
     /// Inspect an installed engine and its referencing overlays/prefixes
     Inspect {
+        /// Engine kind (wine, dxmt, or d3dmetal)
         #[arg(value_enum)]
         kind: EngineKindArg,
+        /// Registered engine ID
         id: String,
     },
     /// Remove an installed engine and its referencing overlays
     Rm {
+        /// Engine kind (wine, dxmt, or d3dmetal)
         #[arg(value_enum)]
         kind: EngineKindArg,
+        /// Registered engine ID
         id: String,
+        /// Remove even if prefixes reference this engine
         #[arg(long)]
         force: bool,
     },
@@ -202,7 +244,7 @@ pub enum EngineCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum CacheCommands {
-    /// Remove cached downloads, DXMT shader caches, logs, or overlays
+    /// Remove cached downloads, DXMT shader caches, logs, or runtime overlays (combinable flags)
     #[command(group(
         ArgGroup::new("cache_targets")
             .required(true)
@@ -210,17 +252,28 @@ pub enum CacheCommands {
             .args(["downloads", "dxmt", "logs", "overlays", "all"])
     ))]
     Clean {
+        /// Remove cached archives under cache/downloads/
         #[arg(long)]
         downloads: bool,
+        /// Remove DXMT shader caches under cache/dxmt-cache/
         #[arg(long)]
         dxmt: bool,
+        /// Remove run and dependency logs under cache/logs/
         #[arg(long)]
         logs: bool,
+        /// Remove assembled runtime overlays under data/runtimes/ (keeps engines/ and prefixes/)
         #[arg(long)]
         overlays: bool,
+        /// Clear downloads, dxmt cache, logs, and overlays (leaves community/, tools/, tmp/ intact)
         #[arg(long)]
         all: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ManagedEngineKindArg {
+    Wine,
+    Dxmt,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -257,22 +310,32 @@ pub enum PrefixCommands {
 pub enum DepsCommands {
     /// Install one or more winetricks verbs into a prefix
     Install {
+        /// Game ID of an initialized prefix
         game_id: String,
+        /// One or more winetricks verbs to install
         #[arg(required = true)]
         deps: Vec<String>,
+        /// Skip creating an automatic pre-deps snapshot before installing
         #[arg(long)]
         no_snapshot: bool,
+        /// Override winetricks script download URL
         #[arg(long)]
         winetricks_url: Option<String>,
+        /// Expected SHA256 checksum for the winetricks script
         #[arg(long)]
         winetricks_sha256: Option<String>,
+        /// Bypass HTTP/SOCKS5 proxy environment variables
         #[arg(long)]
         no_proxy: bool,
+        /// Timeout in seconds per dependency
         #[arg(long, default_value_t = 300)]
         timeout: u64,
     },
     /// List installed winetricks dependencies recorded in prefix.toml
-    List { game_id: String },
+    List {
+        /// Game ID of an initialized prefix
+        game_id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -327,28 +390,21 @@ pub fn run() -> Result<()> {
         Commands::Recipe {
             command: RecipeCommands::Validate { recipe },
         } => {
-            let resolved = if recipe.is_file() {
-                recipe
-            } else {
-                PhotonPaths::resolve()
-                    .and_then(|paths| resolve_recipe_path(&paths, &recipe))
-                    .unwrap_or(recipe)
-            };
-            let recipe = Recipe::from_file(&resolved)?;
+            let recipe = load_recipe_arg(&recipe)?;
             println!(
-                "valid recipe: id={} schema=v{} wine={} backend={:?}{} sync={:?} mode={:?}",
+                "valid recipe: id={} schema=v{} wine={} backend={}{} sync={} mode={}",
                 recipe.game.id,
                 recipe.schema_version,
                 recipe.engine.wine,
-                recipe.graphics.backend,
+                recipe.graphics.backend.as_str(),
                 recipe
                     .graphics
                     .version
                     .as_deref()
                     .map(|v| format!("({v})"))
                     .unwrap_or_default(),
-                recipe.engine.sync,
-                recipe.prefix.mode,
+                recipe.engine.sync.as_str(),
+                recipe.prefix.mode.as_str(),
             );
             Ok(())
         }
@@ -363,17 +419,17 @@ pub fn run() -> Result<()> {
             }
             for (path, recipe) in recipes {
                 println!(
-                    "{}  wine={}  backend={:?}{}  arch={:?}  {}",
+                    "{}  wine={}  backend={}{}  arch={}  {}",
                     recipe.game.id,
                     recipe.engine.wine,
-                    recipe.graphics.backend,
+                    recipe.graphics.backend.as_str(),
                     recipe
                         .graphics
                         .version
                         .as_deref()
                         .map(|v| format!("({v})"))
                         .unwrap_or_default(),
-                    recipe.prefix.arch,
+                    recipe.prefix.arch.as_str(),
                     path.display(),
                 );
             }
@@ -402,13 +458,13 @@ pub fn run() -> Result<()> {
             }
             for entry in hits {
                 println!(
-                    "{}  [{}]  {}  wine={}  backend={:?}  arch={:?}  tags={}",
+                    "{}  [{}]  {}  wine={}  backend={}  arch={}  tags={}",
                     entry.id,
                     entry.category.as_str(),
                     entry.name,
                     entry.wine,
-                    entry.backend,
-                    entry.arch,
+                    entry.backend.as_str(),
+                    entry.arch.as_str(),
                     entry.tags.join(","),
                 );
             }
@@ -433,6 +489,9 @@ pub fn run() -> Result<()> {
                 force,
                 !no_proxy,
             )?;
+            for w in &res.warnings {
+                eprintln!("warning: {w}");
+            }
             println!(
                 "applied recipe: {} -> {} (sha256={})",
                 res.id,
@@ -457,7 +516,7 @@ pub fn run() -> Result<()> {
         } => {
             let paths = PhotonPaths::resolve()?;
             match kind {
-                EngineKindArg::Wine => {
+                ManagedEngineKindArg::Wine => {
                     let e = register_wine(&paths, &id, &path)?;
                     println!(
                         "registered wine engine: id={} version={} root={} msync={} esync={} dxmt_metal_view={} wow64={}",
@@ -470,17 +529,12 @@ pub fn run() -> Result<()> {
                         e.supports_wow64,
                     );
                 }
-                EngineKindArg::Dxmt => {
+                ManagedEngineKindArg::Dxmt => {
                     let e = register_dxmt(&paths, &id, &path)?;
                     println!(
                         "registered dxmt engine: id={} version={} root={} 64bit={} 32bit={}",
                         e.id, e.version, e.root, e.supports_64bit, e.supports_32bit,
                     );
-                }
-                EngineKindArg::D3dmetal => {
-                    return Err(PhotonError::InvalidRecipe(
-                        "use `photon engine import d3dmetal --id <id> --path <gptk_dir>` for external D3DMetal (GPTK) mounting".to_string(),
-                    ));
                 }
             }
             Ok(())
@@ -552,9 +606,8 @@ pub fn run() -> Result<()> {
             command: EngineCommands::Available { kind },
         } => {
             let filter = kind.map(|k| match k {
-                EngineKindArg::Wine => EngineKind::Wine,
-                EngineKindArg::Dxmt => EngineKind::Dxmt,
-                EngineKindArg::D3dmetal => EngineKind::D3dmetal,
+                ManagedEngineKindArg::Wine => EngineKind::Wine,
+                ManagedEngineKindArg::Dxmt => EngineKind::Dxmt,
             });
             for entry in list_catalog(filter) {
                 println!(
@@ -581,13 +634,8 @@ pub fn run() -> Result<()> {
         } => {
             let paths = PhotonPaths::resolve()?;
             let engine_kind = match kind {
-                EngineKindArg::Wine => EngineKind::Wine,
-                EngineKindArg::Dxmt => EngineKind::Dxmt,
-                EngineKindArg::D3dmetal => {
-                    return Err(PhotonError::InvalidRecipe(
-                        "D3DMetal (GPTK) cannot be downloaded; use `photon engine import d3dmetal --id <id> --path <gptk_dir>`".to_string(),
-                    ));
-                }
+                ManagedEngineKindArg::Wine => EngineKind::Wine,
+                ManagedEngineKindArg::Dxmt => EngineKind::Dxmt,
             };
             let summary = install_engine(
                 &paths,
@@ -687,11 +735,21 @@ pub fn run() -> Result<()> {
             let paths = PhotonPaths::resolve()?;
             run_tui(&paths)
         }
-        Commands::Init { recipe, skip_deps } => {
+        Commands::Init {
+            recipe,
+            skip_deps,
+            recreate,
+        } => {
             let paths = PhotonPaths::resolve()?;
-            let resolved = resolve_recipe_path(&paths, &recipe)?;
-            let parsed = Recipe::from_file(&resolved)?;
-            let summary = init_recipe_prefix_with_deps(&paths, &parsed, skip_deps)?;
+            let parsed = load_recipe_arg_with_paths(&paths, &recipe)?;
+            let summary = init_recipe_prefix_with_options(
+                &paths,
+                &parsed,
+                InitOptions {
+                    skip_deps,
+                    recreate,
+                },
+            )?;
             println!(
                 "initialized prefix: game={} wine={} backend={} overlay={} base={} pfx={}",
                 summary.game_id,
@@ -714,8 +772,7 @@ pub fn run() -> Result<()> {
             extra_args,
         } => {
             let paths = PhotonPaths::resolve()?;
-            let resolved = resolve_recipe_path(&paths, &recipe)?;
-            let parsed = Recipe::from_file(&resolved)?;
+            let parsed = load_recipe_arg_with_paths(&paths, &recipe)?;
             let hud_override = if hud {
                 Some(true)
             } else if no_hud {
@@ -806,12 +863,12 @@ pub fn run() -> Result<()> {
             let paths = PhotonPaths::resolve()?;
             let meta = create_snapshot(&paths, &game_id, name.as_deref(), note.as_deref())?;
             println!(
-                "created snapshot: {}/{} (wine={} backend={} arch={:?}{})",
+                "created snapshot: {}/{} (wine={} backend={} arch={}{})",
                 meta.game_id,
                 meta.id,
                 meta.prefix.wine_id,
                 meta.prefix.backend,
-                meta.prefix.arch,
+                meta.prefix.arch.as_str(),
                 meta.note
                     .as_deref()
                     .map(|n| format!(" note=\"{n}\""))
@@ -832,12 +889,12 @@ pub fn run() -> Result<()> {
             }
             for s in snaps {
                 println!(
-                    "{}  created={}  wine={}  backend={}  arch={:?}{}",
+                    "{}  created={}  wine={}  backend={}  arch={}{}",
                     s.id,
                     s.created_at_unix,
                     s.prefix.wine_id,
                     s.prefix.backend,
-                    s.prefix.arch,
+                    s.prefix.arch.as_str(),
                     s.note
                         .as_deref()
                         .map(|n| format!("  note=\"{n}\""))
@@ -859,8 +916,12 @@ pub fn run() -> Result<()> {
             let paths = PhotonPaths::resolve()?;
             let meta = restore_snapshot(&paths, &game_id, &snapshot_id)?;
             println!(
-                "restored snapshot: {}/{} (wine={} backend={} arch={:?})",
-                meta.game_id, meta.id, meta.prefix.wine_id, meta.prefix.backend, meta.prefix.arch,
+                "restored snapshot: {}/{} (wine={} backend={} arch={})",
+                meta.game_id,
+                meta.id,
+                meta.prefix.wine_id,
+                meta.prefix.backend,
+                meta.prefix.arch.as_str(),
             );
             Ok(())
         }
@@ -898,6 +959,11 @@ pub fn run() -> Result<()> {
             validate_game_id(&game_id)?;
             let manifest = paths.game_prefix_dir(&game_id).join(PREFIX_MANIFEST);
             if !manifest.is_file() {
+                if paths.game_prefix_dir(&game_id).join("pfx").is_dir() {
+                    return Err(PhotonError::CorruptManifest(format!(
+                        "existing prefix '{game_id}' is missing {PREFIX_MANIFEST}; run `photon init {game_id} --recreate` to rebuild or `photon prefix rm {game_id}` to clean it up"
+                    )));
+                }
                 return Err(PhotonError::PrefixNotFound(game_id));
             }
             let meta: PrefixMetadata = read_toml_file(&manifest)?;
@@ -907,7 +973,7 @@ pub fn run() -> Result<()> {
                 "dxmt" => GraphicsBackendKind::Dxmt,
                 "d3dmetal" => GraphicsBackendKind::D3dmetal,
                 other => {
-                    return Err(PhotonError::InvalidRecipe(format!(
+                    return Err(PhotonError::CorruptManifest(format!(
                         "unknown backend '{other}' in prefix manifest for '{game_id}'"
                     )));
                 }
@@ -950,10 +1016,18 @@ pub fn run() -> Result<()> {
                     timeout_secs: timeout,
                 },
             )?;
+            let installed_str = if result.installed_now.is_empty() {
+                "(none)".to_string()
+            } else {
+                result.installed_now.join(", ")
+            };
+            let already_str = if result.already_installed.is_empty() {
+                "(none)".to_string()
+            } else {
+                result.already_installed.join(", ")
+            };
             println!(
-                "deps updated for {game_id}: installed={:?} already_installed={:?}{}",
-                result.installed_now,
-                result.already_installed,
+                "deps updated for {game_id}: installed={installed_str} already_installed={already_str}{}",
                 result
                     .snapshot_id
                     .as_deref()
@@ -971,6 +1045,11 @@ pub fn run() -> Result<()> {
             validate_game_id(&game_id)?;
             let manifest = paths.game_prefix_dir(&game_id).join(PREFIX_MANIFEST);
             if !manifest.is_file() {
+                if paths.game_prefix_dir(&game_id).join("pfx").is_dir() {
+                    return Err(PhotonError::CorruptManifest(format!(
+                        "existing prefix '{game_id}' is missing {PREFIX_MANIFEST}; run `photon init {game_id} --recreate` to rebuild or `photon prefix rm {game_id}` to clean it up"
+                    )));
+                }
                 return Err(PhotonError::PrefixNotFound(game_id));
             }
             let meta: PrefixMetadata = read_toml_file(&manifest)?;
@@ -986,29 +1065,66 @@ pub fn run() -> Result<()> {
     }
 }
 
+fn parse_workers(raw: &str) -> std::result::Result<usize, String> {
+    let val: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid worker count '{raw}' (expected integer 1..=16)"))?;
+    if (1..=16).contains(&val) {
+        Ok(val)
+    } else {
+        Err(format!("worker count {val} out of range (expected 1..=16)"))
+    }
+}
+
+fn load_recipe_arg(arg: &std::path::Path) -> Result<Recipe> {
+    if arg.is_file() {
+        return Recipe::from_file(arg);
+    }
+    let paths = PhotonPaths::resolve()?;
+    load_recipe_arg_with_paths(&paths, arg)
+}
+
+fn load_recipe_arg_with_paths(paths: &PhotonPaths, arg: &std::path::Path) -> Result<Recipe> {
+    let resolved = resolve_recipe_path(paths, arg)?;
+    match Recipe::from_file(&resolved) {
+        Err(PhotonError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound
+                && arg.to_str().is_some_and(validate_id) =>
+        {
+            let id = arg.to_str().unwrap_or_default();
+            let candidate = paths.recipes_dir().join(format!("{id}.toml"));
+            Err(PhotonError::InvalidInput(format!(
+                "recipe '{id}' not found as a file or at {}",
+                candidate.display()
+            )))
+        }
+        other => other,
+    }
+}
+
 fn format_paths_text(paths: &PhotonPaths) -> String {
     let mode = match &paths.mode {
         PathMode::PhotonHome(p) => format!("PHOTON_HOME ({})", p.display()),
         PathMode::Xdg => "XDG".to_string(),
     };
     format!(
-        "mode:          {mode}\n\
-         config_dir:    {}\n\
-         data_dir:      {}\n\
-         cache_dir:     {}\n\
-         recipes_dir:   {}\n\
-         engines_wine:  {}\n\
-         engines_dxmt:  {}\n\
-         engines_d3d:   {}\n\
-         runtimes_dir:  {}\n\
-         base_prefixes: {}\n\
-         prefixes_dir:  {}\n\
-         downloads_dir: {}\n\
-         dxmt_cache:    {}\n\
-         logs_dir:      {}\n\
-         tmp_dir:       {}\n\
-         tools_dir:     {}\n\
-         community_dir: {}\n",
+        "mode:             {mode}\n\
+         config_dir:       {}\n\
+         data_dir:         {}\n\
+         cache_dir:        {}\n\
+         recipes_dir:      {}\n\
+         engines_wine:     {}\n\
+         engines_dxmt:     {}\n\
+         engines_d3dmetal: {}\n\
+         runtimes_dir:     {}\n\
+         base_prefixes:    {}\n\
+         prefixes_dir:     {}\n\
+         downloads_dir:    {}\n\
+         dxmt_cache:       {}\n\
+         logs_dir:         {}\n\
+         tmp_dir:          {}\n\
+         tools_dir:        {}\n\
+         community_cache:  {}\n",
         paths.config_dir.display(),
         paths.data_dir.display(),
         paths.cache_dir.display(),
@@ -1206,7 +1322,13 @@ mod tests {
         assert!(Cli::try_parse_from(["photon", "engine", "rm", "dxmt", "v0.81", "--force"]).is_ok());
         assert!(Cli::try_parse_from(["photon", "cache", "clean"]).is_err());
         assert!(Cli::try_parse_from(["photon", "cache", "clean", "--all"]).is_ok());
-        assert!(Cli::try_parse_from(["photon", "init", "game.toml", "--skip-deps"]).is_ok());
+        assert!(Cli::try_parse_from(["photon", "init", "game.toml", "--skip-deps", "--recreate"]).is_ok());
+        assert!(Cli::try_parse_from(["photon", "engine", "register", "d3dmetal", "--id", "g", "--path", "/p"]).is_err());
+        assert!(Cli::try_parse_from(["photon", "engine", "install", "d3dmetal", "g"]).is_err());
+        assert!(Cli::try_parse_from(["photon", "engine", "available", "d3dmetal"]).is_err());
+        assert!(Cli::try_parse_from(["photon", "engine", "install", "wine", "s1", "--workers", "0"]).is_err());
+        assert!(Cli::try_parse_from(["photon", "engine", "install", "wine", "s1", "--workers", "17"]).is_err());
+        assert!(Cli::try_parse_from(["photon", "engine", "install", "wine", "s1", "--workers", "16"]).is_ok());
         assert!(
             Cli::try_parse_from([
                 "photon",

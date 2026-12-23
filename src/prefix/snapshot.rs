@@ -210,7 +210,7 @@ pub fn restore_snapshot(
 
     let meta: SnapshotMetadata = read_toml_file(&snap_manifest)?;
     if meta.game_id != game_id || meta.prefix.game_id != game_id {
-        return Err(PhotonError::InvalidRecipe(format!(
+        return Err(PhotonError::CorruptManifest(format!(
             "snapshot '{game_id}/{snapshot_id}' metadata game_id mismatch (snapshot='{}', prefix='{}')",
             meta.game_id, meta.prefix.game_id
         )));
@@ -436,7 +436,7 @@ mod tests {
         write_toml_file(&mismatch_dir.join(SNAPSHOT_MANIFEST), &wrong_meta).unwrap();
         assert!(matches!(
             restore_snapshot(&paths, "demo", "wrong-game"),
-            Err(PhotonError::InvalidRecipe(ref m)) if m.contains("game_id mismatch")
+            Err(PhotonError::CorruptManifest(ref m)) if m.contains("game_id mismatch")
         ));
 
         assert!(matches!(

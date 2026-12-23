@@ -35,8 +35,8 @@ photon recipe apply celeste64 --game-dir /path/to/Celeste64
 | 名称 | 分类 | 架构 | 图形链路 | Wine / 后端 | 备注 | 模板 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Celeste 64: Fragments of the Mountain** (`v1.1.1`) | game | 64 位（.NET 8） | OpenGL 4.1 → Metal + CoreAudio | `sikarugir-10.0_8` + `builtin` | `[env]` 设置 `DOTNET_EnableWriteXorExecute = "0"` 解决 W^X 卡住问题；FMOD 音频与资源加载正常 | [celeste64.toml](games/celeste64.toml) |
-| **Unigine Superposition 1.1** | benchmark | 64 位 | Direct3D 11 → Metal | `sikarugir-10.0_8` + `dxmt v0.81` | `Apple M2 Pro` + `D3D_FEATURE_LEVEL_11_1` + `[libMTLHud]` 正常挂载，无 `wined3d` 回退 | [unigine-superposition.toml](benchmarks/unigine-superposition.toml) |
-| **Unigine Heaven 4.0** | benchmark | 32 位 WoW64 | Direct3D 11 → Metal | `sikarugir-10.0_8` + `dxmt v0.81` | `Apple M2 Pro` + `D3D_FEATURE_LEVEL_11_1` + `[libMTLHud]` 曲面细分场景稳定运行 | [unigine-heaven.toml](benchmarks/unigine-heaven.toml) |
+| **Unigine Superposition 1.1** | benchmark | 64 位 | Direct3D 11 → Metal | `sikarugir-10.0_8` + `dxmt v0.81` | 默认 `1280x720` 窗口化、无音频（`-sound_app null`）、`-quality low -textures low`；`Apple M2 Pro` + `D3D_FEATURE_LEVEL_11_1` + `[libMTLHud]` 正常挂载 | [unigine-superposition.toml](benchmarks/unigine-superposition.toml) |
+| **Unigine Heaven 4.0** | benchmark | 32 位 WoW64 | Direct3D 11 → Metal | `sikarugir-10.0_8` + `dxmt v0.81` | 默认 `1280x720` 窗口化、无音频（`-sound_app null`）；`Apple M2 Pro` + `D3D_FEATURE_LEVEL_11_1` + `[libMTLHud]` 曲面细分场景稳定运行 | [unigine-heaven.toml](benchmarks/unigine-heaven.toml) |
 
 ## 新增或修改配方
 

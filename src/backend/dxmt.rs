@@ -28,7 +28,7 @@ fn copy_matching_files_with_backup(
 ) -> Result<usize> {
     if !src_dir.is_dir() {
         if required {
-            return Err(PhotonError::InvalidRecipe(format!(
+            return Err(PhotonError::InvalidEngineBundle(format!(
                 "required DXMT source directory missing: {}",
                 src_dir.display()
             )));
@@ -37,7 +37,7 @@ fn copy_matching_files_with_backup(
     }
     if !dst_dir.is_dir() {
         if required {
-            return Err(PhotonError::InvalidRecipe(format!(
+            return Err(PhotonError::InvalidEngineBundle(format!(
                 "required target directory missing: {}",
                 dst_dir.display()
             )));
@@ -45,7 +45,7 @@ fn copy_matching_files_with_backup(
         return Ok(0);
     }
     if fs::symlink_metadata(dst_dir).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(PhotonError::InvalidRecipe(format!(
+        return Err(PhotonError::UnsafePath(format!(
             "refusing to write into symlinked target directory: {}",
             dst_dir.display()
         )));
@@ -109,7 +109,7 @@ fn copy_matching_files_with_backup(
     }
 
     if required && copied == 0 {
-        return Err(PhotonError::InvalidRecipe(format!(
+        return Err(PhotonError::InvalidEngineBundle(format!(
             "no *.{ext} files found in required DXMT directory: {}",
             src_dir.display()
         )));
@@ -376,11 +376,11 @@ mod tests {
         let backend = DxmtBackend::new("v0.81".to_string(), dxmt_tmp.path().to_path_buf());
         assert!(matches!(
             backend.install_to_overlay(overlay_tmp.path()),
-            Err(PhotonError::InvalidRecipe(_))
+            Err(PhotonError::InvalidEngineBundle(_))
         ));
         assert!(matches!(
             backend.install_to_prefix(overlay_tmp.path(), PrefixArch::Win64),
-            Err(PhotonError::InvalidRecipe(_))
+            Err(PhotonError::InvalidEngineBundle(_))
         ));
 
         // Present but empty required directory must also fail
@@ -388,7 +388,7 @@ mod tests {
         fs::create_dir_all(overlay_tmp.path().join("lib/wine/x86_64-unix")).unwrap();
         assert!(matches!(
             backend.install_to_overlay(overlay_tmp.path()),
-            Err(PhotonError::InvalidRecipe(ref m)) if m.contains("no *.so")
+            Err(PhotonError::InvalidEngineBundle(ref m)) if m.contains("no *.so")
         ));
     }
 

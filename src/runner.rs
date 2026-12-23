@@ -57,7 +57,7 @@ impl LaunchPlan {
         out.push_str(&format!("wine_bin:      {}\n", self.wine_bin.display()));
         out.push_str(&format!("wineserver:    {}\n", self.wineserver_bin.display()));
         out.push_str(&format!("prefix_dir:    {}\n", self.prefix_dir.display()));
-        out.push_str(&format!("prefix_mode:   {:?}\n", self.prefix_mode));
+        out.push_str(&format!("prefix_mode:   {}\n", self.prefix_mode.as_str()));
         out.push_str(&format!("log_file:      {}\n", self.log_file.display()));
         out.push_str(&format!("exe:           {}\n", self.exe));
         out.push_str(&format!("args:          {:?}\n", self.args));
@@ -145,7 +145,7 @@ pub fn resolve_winedebug(spec: &str) -> Result<String> {
         {
             Ok(s.to_string())
         }
-        other => Err(PhotonError::InvalidRecipe(format!(
+        other => Err(PhotonError::InvalidInput(format!(
             "unknown --debug preset '{other}' (expected dll, err, audio, all, or raw WINEDEBUG spec)"
         ))),
     }

@@ -14,7 +14,7 @@
   - `dxmt`：Direct3D 10/11 → Metal（支持 64 位与 32 位 WoW64，可开启 Apple Metal Performance HUD）。
   - `d3dmetal`：合规挂载外部 Apple GPTK / D3DMetal 目录（**零二进制拷贝**，符号链接只读引用）。
   - `builtin`：Wine 原生 OpenGL-on-Metal / WineD3D 渲染管线。
-- **零全局环境污染**：默认遵循 XDG 目录规范（`~/.config/photon`、`~/.local/share/photon`、`~/.cache/photon`），也可通过 `PHOTON_HOME` 一键实现 100% 便携与目录隔离；不改动系统 `brew`、`python` 或全局 `winetricks`。
+- **零全局环境污染**：默认遵循 XDG 目录规范（`~/.config/photon`、`~/.local/share/photon`、`~/.cache/photon`），也可通过 `PHOTON_HOME` 将全部数据完全隔离在指定目录；不改动系统 `brew`、`python` 或全局 `winetricks`。
 - **内置纯 Rust 下载器与固定版本依赖**：自带 HTTP/1.1 多分片断点续传与 SHA256 校验（支持 HTTP / SOCKS5 代理及 `--no-proxy`），并锁定 `winetricks` 版本 `20260125`（SHA256 校验）。
 - **进程级隔离与安全实现**：支持 Wine `AppDefaults` 单进程 DLL 覆写与优雅的 `wineserver` 进程回收（超时 / 中断可控）；纯 Rust 编写，全程 **0 `unsafe`**、**0 `tokio`**、**0 生产路径 `unwrap()`**。
 - **轻量交互式 TUI**：内置基于 `ratatui` 的终端界面（`photon tui`），一站式浏览配方、引擎、快照与环境体检。
@@ -27,7 +27,7 @@
 | :--- | :--- |
 | **硬件** | Apple Silicon Mac（M1 / M2 / M3 / M4） |
 | **系统与文件系统** | macOS（建议使用 **APFS** 分区以启用 CoW 克隆与快照） |
-| **转译层** | Rosetta 2：`softwareupdate --install-rosetta` |
+| **转译层** | Rosetta 2：`softwareupdate --install-rosetta --agree-to-license` |
 | **构建工具** | Rust 工具链（Edition 2024，`cargo`） |
 
 构建完成后可直接运行 `photon doctor` 一键检查主机环境（Rosetta 2、APFS CoW、已注册引擎、`winetricks` 与 `cabextract` 状态）。
@@ -76,12 +76,12 @@ photon recipe sync --source ./recipes
 photon recipe search
 
 # 校验 SHA256 并绑定到本地游戏目录
-photon recipe apply unigine-superposition --game-dir /path/to/Superposition
+photon recipe apply celeste64 --game-dir /path/to/Celeste64
 ```
 
 #### 方式 B：手写一份最小 `game.toml`
 
-例如为 **Celeste 64**（64 位 `.NET 8` + OpenGL 4.1 on Metal + CoreAudio）创建 `celeste64.toml`：
+例如为 **Celeste 64**（64 位 `.NET 8` + OpenGL 4.1 on Metal + CoreAudio）创建 `~/.config/photon/recipes/celeste64.toml`（若设置了 `PHOTON_HOME`，则保存到 `$PHOTON_HOME/config/recipes/celeste64.toml`）：
 
 ```toml
 schema_version = 1
@@ -111,22 +111,22 @@ DOTNET_EnableWriteXorExecute = "0"
 
 ```bash
 # 校验配方语法与字段
-photon recipe validate celeste64.toml
+photon recipe validate celeste64
 
 # 初始化 APFS CoW Overlay 与游戏 Prefix（加 --skip-deps 可跳过 winetricks 依赖）
-photon init celeste64.toml
+photon init celeste64
 
 # 给干净容器打一个快照，随时可一键回滚
 photon prefix snapshot create celeste64 --name clean --note "fresh install"
 
 # 预览完整启动计划（不真正拉起游戏）
-photon run celeste64.toml --dry-run
+photon run celeste64 --dry-run
 
 # 启动游戏（可用 --hud / --no-hud 覆盖配方设置）
-photon run celeste64.toml --hud
+photon run celeste64 --hud
 ```
 
-> 对于已通过 `photon recipe apply` 存入 `config/recipes/` 的配方，`validate`、`init` 和 `run` 均支持直接传 `<game_id>`（例如 `photon run unigine-superposition --hud`）。
+> **提示**：如果你的 `.toml` 配方保存在 `config/recipes/` 之外，也可以直接将文件路径（如 `./celeste64.toml`）传给 `validate`、`init` 或 `run`。
 
 ### 5. 快照回滚
 
@@ -168,7 +168,7 @@ Runner (AppDefaults 进程隔离 / 环境变量保护 / 日志落盘 / 超时与
 | **Data** | `~/.local/share/photon` | `$PHOTON_HOME/data` | `engines/`、`runtimes/`、`base_prefixes/`、`prefixes/`（含 `snapshots/`） |
 | **Cache** | `~/.cache/photon` | `$PHOTON_HOME/cache` | `downloads/`、`dxmt-cache/`、`logs/`、`tools/`、`community/`、`tmp/` |
 
-以上目录在创建时会自动尝试标记 `com.apple.metadata:com_apple_backup_excludeItem`，避免占用 Time Machine 备份空间。随时运行 `photon paths --json` 可查看完整解析结果。
+Data 与 Cache 目录在创建时会自动尝试标记 `com.apple.metadata:com_apple_backup_excludeItem`，避免占用 Time Machine 备份空间（`config/` 中的配方继续正常备份）。随时运行 `photon paths --json` 可查看完整解析结果。
 
 ---
 
@@ -180,7 +180,7 @@ schema_version = 1
 [game]
 id = "my-game"                          # 1..=64 位 [a-z0-9._-]，不能以 '.' 或 '-' 开头，不含 '..'
 name = "My Windows Game"                # 可选，展示名称
-exe = "/path/to/MyGame/Launcher.exe"    # 必填，可执行文件绝对路径
+exe = "/path/to/MyGame/Launcher.exe"    # 必填，macOS 绝对路径（推荐）或 Windows C:\... 路径
 args = ["-windowed"]                    # 可选，默认启动参数
 workdir = "/path/to/MyGame"             # 可选，工作目录
 
@@ -190,7 +190,7 @@ sync = "auto"                           # auto | msync | esync | none
 
 [graphics]
 backend = "dxmt"                        # dxmt | d3dmetal | builtin
-version = "v0.81"                       # dxmt / d3dmetal 对应的已注册引擎 ID
+version = "v0.81"                       # builtin 省略；dxmt / d3dmetal 填对应已注册引擎 ID
 hud = true                              # 是否开启 Apple Metal Performance HUD
 
 [prefix]
@@ -205,7 +205,7 @@ deps = []                               # 可选，init 时自动安装的 winet
 DXMT_CONFIG = "d3d11.preferredMaxFrameRate=60"
 
 [process_overrides.args]
-# 配合 `photon run --override-exe <exe>` 或针对特定可执行文件的额外参数
+# 按可执行文件 basename（不区分大小写）匹配 game.exe 及 `--override-exe`
 "Launcher.exe" = ["-no-cef-sandbox"]
 
 [process_overrides.dll_overrides]
@@ -259,12 +259,14 @@ photon engine import d3dmetal --id gptk --path /path/to/game-porting-toolkit
 
 ## CLI 命令速查
 
+> 约定：`<recipe>` 支持传入 `<game_id>`（从 `config/recipes/<id>.toml` 查找）或 `.toml` 文件路径；`<game_id>` 指配方中的 `[game].id`。
+
 | 分类 | 命令 | 说明 |
 | :--- | :--- | :--- |
 | **诊断与路径** | `photon paths [--json]` | 查看解析后的 Config / Data / Cache 目录 |
 | | `photon doctor` | 检查 Rosetta 2、APFS CoW、引擎完整性、`winetricks` 与 `cabextract` |
 | **引擎管理** | `photon engine available [wine\|dxmt]` | 列出内置引擎目录 |
-| | `photon engine install <wine\|dxmt> <id> [--url] [--sha256] [--workers] [--no-proxy]` | 下载、校验并注册引擎 |
+| | `photon engine install <wine\|dxmt> <id> [--url] [--sha256] [--workers <1..16>] [--no-proxy]` | 下载、校验并注册引擎 |
 | | `photon engine register <wine\|dxmt> --id <id> --path <dir>` | 注册本地已解压的引擎 |
 | | `photon engine import d3dmetal --id <id> --path <gptk_dir>` | 只读引用挂载外部 D3DMetal（GPTK） |
 | | `photon engine list` | 列出所有已注册/已挂载引擎及其能力标志 |
@@ -276,17 +278,17 @@ photon engine import d3dmetal --id gptk --path /path/to/game-porting-toolkit
 | | `photon recipe sync [--source <url\|dir>] [--no-proxy]` | 同步社区/本地配方索引到缓存 |
 | | `photon recipe search [query]` | 搜索已缓存的社区配方索引 |
 | | `photon recipe apply <id> --game-dir <dir> [--source] [--force] [--no-proxy]` | 下载、校验 SHA256 并绑定到本地游戏目录 |
-| **容器与运行** | `photon init <recipe> [--skip-deps]` | 构建 CoW Overlay、初始化 Prefix 并按需安装依赖 |
-| | `photon run <recipe> [--hud\|--no-hud] [--debug <ch>] [--dry-run] [--timeout <s>] [--override-exe <exe>] [-- <args>...]` | 启动游戏并完整记录日志（超时退出码 `124`，中断 `130`） |
+| **容器与运行** | `photon init <recipe> [--skip-deps] [--recreate]` | 构建 CoW Overlay、初始化 Prefix；`--recreate` 按新配方重建并保留 `snapshots/` |
+| | `photon run <recipe> [--hud\|--no-hud] [--debug <preset\|spec>] [--dry-run] [--timeout <s>] [--override-exe <exe>] [-- <args>...]` | 启动游戏并完整记录日志（`--debug` 预设：`dll`/`err`/`audio`/`all`；超时退出码 `124`，中断 `130`） |
 | | `photon prefix rm <game_id>` | 删除游戏 Prefix 目录 |
 | | `photon prefix reset <game_id>` | 从 `base_prefix` 重置 Prefix（保留 `snapshots/`） |
 | **快照与依赖** | `photon prefix snapshot create <game_id> [--name] [--note]` | 创建 APFS CoW 快照 |
 | | `photon prefix snapshot list <game_id>` | 列出快照 |
 | | `photon prefix snapshot restore <game_id> <snapshot_id>` | 回滚快照 |
 | | `photon prefix snapshot rm <game_id> <snapshot_id>` | 删除快照 |
-| | `photon prefix deps install <game_id> <deps>... [--no-snapshot] [--timeout <s>] [--no-proxy]` | 自动下载校验 `winetricks` 并安装运行库（安装前自动创建快照） |
+| | `photon prefix deps install <game_id> <deps>... [--no-snapshot] [--winetricks-url] [--winetricks-sha256] [--timeout <s>] [--no-proxy]` | 自动下载校验 `winetricks` 并安装运行库（安装前自动创建快照） |
 | | `photon prefix deps list <game_id>` | 查看已记录的依赖 |
-| **缓存与界面** | `photon cache clean <--downloads\|--dxmt\|--logs\|--overlays\|--all>` | 清理指定缓存（支持只读 Overlay 与符号链接安全删除） |
+| **缓存与界面** | `photon cache clean [--downloads] [--dxmt] [--logs] [--overlays] [--all]` | 可组合清理缓存（`--overlays` 仅清 `data/runtimes/`；`--all` 保留 `community/`、`tools/`、`tmp/`） |
 | | `photon tui` | 启动交互式终端界面 |
 
 ---
@@ -296,7 +298,7 @@ photon engine import d3dmetal --id gptk --path /path/to/game-porting-toolkit
 - **启动前想先看究竟会执行什么？**
   使用 `photon run <recipe> --dry-run` 查看完整的 `wine` 路径、参数、工作目录、环境变量和被清除的宿主变量。
 - **需要诊断 DLL 加载或缺库问题？**
-  使用 `photon run <recipe> --debug dll`（底层等价于在日志中打开 `+loaddll`），日志文件位于 `cache/logs/`。
+  使用 `photon run <recipe> --debug dll`（等价于 `WINEDEBUG=+loaddll,err+module`），也支持 `err`、`audio`、`all` 预设或自定义 `WINEDEBUG` 表达式，日志文件位于 `cache/logs/`。
 - **.NET 8 游戏在启动后卡住不动？**
   在配方的 `[env]` 中加入 `DOTNET_EnableWriteXorExecute = "0"`（已在 Celeste 64 上通过单变量 A/B 对照实证定位）。
 - **安装 `winetricks` 依赖失败怎么办？**
@@ -319,10 +321,10 @@ photon engine import d3dmetal --id gptk --path /path/to/game-porting-toolkit
 ### 本地开发与测试
 
 ```bash
-# 单元测试（91 passed）
+# 单元测试
 cargo test --offline --lib
 
-# 集成测试（10 passed；含本地 127.0.0.1 HTTP 断流续传、winetricks 篡改恢复与完整 CLI 流程）
+# 集成测试（含本地 127.0.0.1 HTTP 断流续传、winetricks 篡改恢复与完整 CLI 流程）
 cargo test --offline --test cli_integration
 
 # 静态检查（0 warnings）

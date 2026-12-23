@@ -67,7 +67,7 @@ pub fn ensure_winetricks(
     let dest = paths.winetricks_bin();
     if let Ok(meta) = fs::symlink_metadata(&dest) {
         if meta.file_type().is_symlink() {
-            return Err(PhotonError::InvalidRecipe(format!(
+            return Err(PhotonError::UnsafePath(format!(
                 "refusing to execute or chmod symlinked winetricks path: {}",
                 dest.display()
             )));
@@ -120,7 +120,7 @@ fn ensure_executable(path: &Path) -> Result<()> {
         source,
     })?;
     if meta.file_type().is_symlink() {
-        return Err(PhotonError::InvalidRecipe(format!(
+        return Err(PhotonError::UnsafePath(format!(
             "refusing to chmod symlink: {}",
             path.display()
         )));
@@ -620,7 +620,7 @@ mod tests {
         std::os::unix::fs::symlink(&ext, paths.winetricks_bin()).unwrap();
 
         let err = ensure_winetricks(&paths, None, None, false).expect_err("symlink refused");
-        assert!(matches!(err, PhotonError::InvalidRecipe(ref m) if m.contains("symlink")));
+        assert!(matches!(err, PhotonError::UnsafePath(ref m) if m.contains("symlink")));
     }
 
     #[test]

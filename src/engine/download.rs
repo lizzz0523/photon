@@ -1106,47 +1106,47 @@ pub(crate) fn validate_tar_verbose_listing(listing: &str) -> Result<()> {
             continue;
         };
         if line.contains(" link to ") {
-            return Err(PhotonError::InvalidRecipe(format!(
+            return Err(PhotonError::UnsafePath(format!(
                 "archive hardlink entry rejected: '{line}'"
             )));
         }
         match mode_char {
             '-' | 'd' => {
                 let path = extract_verbose_tar_path(line).ok_or_else(|| {
-                    PhotonError::InvalidRecipe(format!(
+                    PhotonError::UnsafePath(format!(
                         "could not parse tar verbose entry: '{line}'"
                     ))
                 })?;
                 if !is_safe_archive_path(path) {
-                    return Err(PhotonError::InvalidRecipe(format!(
+                    return Err(PhotonError::UnsafePath(format!(
                         "unsafe archive path entry rejected: '{path}'"
                     )));
                 }
             }
             'l' => {
                 let path_part = extract_verbose_tar_path(line).ok_or_else(|| {
-                    PhotonError::InvalidRecipe(format!(
+                    PhotonError::UnsafePath(format!(
                         "could not parse tar symlink entry: '{line}'"
                     ))
                 })?;
                 let (entry_path, target) = path_part.split_once(" -> ").ok_or_else(|| {
-                    PhotonError::InvalidRecipe(format!(
+                    PhotonError::UnsafePath(format!(
                         "malformed tar symlink entry: '{line}'"
                     ))
                 })?;
                 if !is_safe_archive_path(entry_path) {
-                    return Err(PhotonError::InvalidRecipe(format!(
+                    return Err(PhotonError::UnsafePath(format!(
                         "unsafe archive symlink path rejected: '{entry_path}'"
                     )));
                 }
                 if !target_stays_within_root(entry_path, target) {
-                    return Err(PhotonError::InvalidRecipe(format!(
+                    return Err(PhotonError::UnsafePath(format!(
                         "archive symlink escapes root: '{entry_path}' -> '{target}'"
                     )));
                 }
             }
             _ => {
-                return Err(PhotonError::InvalidRecipe(format!(
+                return Err(PhotonError::UnsafePath(format!(
                     "disallowed tar entry type '{mode_char}' rejected: '{line}'"
                 )));
             }
@@ -1179,7 +1179,7 @@ pub(crate) fn verify_extracted_symlinks_within(extract_dir: &Path) -> Result<()>
                 let rel_entry = path
                     .strip_prefix(root)
                     .map_err(|_| {
-                        PhotonError::InvalidRecipe(format!(
+                        PhotonError::UnsafePath(format!(
                             "extracted symlink outside root: {}",
                             path.display()
                         ))
@@ -1187,7 +1187,7 @@ pub(crate) fn verify_extracted_symlinks_within(extract_dir: &Path) -> Result<()>
                     .to_string_lossy();
                 let target_str = target.to_string_lossy();
                 if !target_stays_within_root(&rel_entry, &target_str) {
-                    return Err(PhotonError::InvalidRecipe(format!(
+                    return Err(PhotonError::UnsafePath(format!(
                         "extracted symlink escapes root: '{rel_entry}' -> '{target_str}'"
                     )));
                 }
@@ -1216,7 +1216,7 @@ pub fn install_engine(
         EngineKind::Wine => paths.engines_wine_dir().join(id),
         EngineKind::Dxmt => paths.engines_dxmt_dir().join(id),
         EngineKind::D3dmetal => {
-            return Err(PhotonError::InvalidRecipe(
+            return Err(PhotonError::InvalidInput(
                 "D3DMetal (GPTK) cannot be downloaded; use `photon engine import d3dmetal --id <id> --path <gptk_dir>`"
                     .to_string(),
             ));
@@ -1323,7 +1323,7 @@ pub fn install_engine(
                 register_dxmt_with_sha256(paths, id, &source_root, Some(&outcome.sha256))?.version
             }
             EngineKind::D3dmetal => {
-                return Err(PhotonError::InvalidRecipe(
+                return Err(PhotonError::InvalidInput(
                     "D3DMetal (GPTK) cannot be downloaded; use `photon engine import d3dmetal`"
                         .to_string(),
                 ));

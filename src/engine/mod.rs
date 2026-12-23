@@ -379,7 +379,7 @@ pub fn discover_wine_root(engine_dir: &Path) -> Result<String> {
         }
     }
 
-    Err(PhotonError::InvalidRecipe(format!(
+    Err(PhotonError::InvalidEngineBundle(format!(
         "could not locate bin/wine inside {}",
         engine_dir.display()
     )))
@@ -581,7 +581,7 @@ fn discover_dxmt_root(engine_dir: &Path) -> Result<String> {
         }
     }
 
-    Err(PhotonError::InvalidRecipe(format!(
+    Err(PhotonError::InvalidEngineBundle(format!(
         "could not locate DXMT x86_64-unix/x86_64-windows inside {}",
         engine_dir.display()
     )))
@@ -638,7 +638,7 @@ pub(crate) fn register_wine_with_sha256(
         let wine_root = join_rel(&staging, &root);
         let wineserver_path = wine_root.join("bin/wineserver");
         if !wineserver_path.is_file() {
-            return Err(PhotonError::InvalidRecipe(format!(
+            return Err(PhotonError::InvalidEngineBundle(format!(
                 "missing required bin/wineserver inside {}",
                 wine_root.display()
             )));
@@ -723,7 +723,7 @@ pub(crate) fn register_dxmt_with_sha256(
         let has_unix_so = dir_has_file_with_ext(&dxmt_root.join("x86_64-unix"), "so");
         let has_win64_dll = dir_has_file_with_ext(&dxmt_root.join("x86_64-windows"), "dll");
         if !has_unix_so || !has_win64_dll {
-            return Err(PhotonError::InvalidRecipe(format!(
+            return Err(PhotonError::InvalidEngineBundle(format!(
                 "DXMT bundle at {} must contain at least one x86_64-unix/*.so and x86_64-windows/*.dll",
                 dxmt_root.display()
             )));
@@ -772,7 +772,7 @@ pub fn validate_rel_path(rel: &str, field: &str) -> Result<()> {
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
     {
-        return Err(PhotonError::InvalidRecipe(format!(
+        return Err(PhotonError::UnsafePath(format!(
             "unsafe relative path in {field}: '{trimmed}'"
         )));
     }
@@ -789,7 +789,7 @@ fn validate_plain_dll_name(name: &str) -> Result<()> {
     if ok {
         Ok(())
     } else {
-        Err(PhotonError::InvalidRecipe(format!(
+        Err(PhotonError::UnsafePath(format!(
             "unsafe DLL filename in D3DMetal manifest: '{name}'"
         )))
     }
@@ -878,7 +878,7 @@ pub fn discover_d3dmetal_dirs(root: &Path) -> Result<(PathBuf, PathBuf, Vec<Stri
         }
     }
 
-    Err(PhotonError::InvalidRecipe(format!(
+    Err(PhotonError::InvalidEngineBundle(format!(
         "could not locate a valid D3DMetal (GPTK) layout inside {} (checked: {})",
         root.display(),
         diagnostics.join("; ")
@@ -1187,7 +1187,7 @@ fn list_engines_in<T: for<'de> Deserialize<'de>>(dir: &Path) -> Result<Vec<T>> {
 
 pub fn write_toml_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let encoded = toml::to_string_pretty(value)
-        .map_err(|e| PhotonError::InvalidRecipe(format!("toml serialize failed: {e}")))?;
+        .map_err(|e| PhotonError::CorruptManifest(format!("toml serialize failed: {e}")))?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|source| PhotonError::Io {
         path: parent.to_path_buf(),
@@ -1217,7 +1217,7 @@ pub fn read_toml_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
         source,
     })?;
     toml::from_str(&content)
-        .map_err(|e| PhotonError::InvalidRecipe(format!("{}: {e}", path.display())))
+        .map_err(|e| PhotonError::CorruptManifest(format!("{}: {e}", path.display())))
 }
 
 #[cfg(test)]
@@ -1446,7 +1446,7 @@ mod tests {
         // Incomplete directory must fail clearly
         let incomplete = TempDir::new().unwrap();
         let err = import_d3dmetal(&paths, "bad-gptk", incomplete.path()).unwrap_err();
-        assert!(matches!(err, PhotonError::InvalidRecipe(_)));
+        assert!(matches!(err, PhotonError::InvalidEngineBundle(_)));
     }
 
     #[cfg(target_os = "macos")]

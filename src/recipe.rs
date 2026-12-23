@@ -67,6 +67,17 @@ pub enum SyncMode {
     None,
 }
 
+impl SyncMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Msync => "msync",
+            Self::Esync => "esync",
+            Self::None => "none",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct GraphicsConfig {
     pub backend: GraphicsBackendKind,
@@ -82,6 +93,16 @@ pub enum GraphicsBackendKind {
     Dxmt,
     D3dmetal,
     Builtin,
+}
+
+impl GraphicsBackendKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Dxmt => "dxmt",
+            Self::D3dmetal => "d3dmetal",
+            Self::Builtin => "builtin",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -104,12 +125,30 @@ pub enum PrefixArch {
     Wow64,
 }
 
+impl PrefixArch {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Win64 => "win64",
+            Self::Wow64 => "wow64",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum PrefixMode {
     #[default]
     Exclusive,
     Shared,
+}
+
+impl PrefixMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Exclusive => "exclusive",
+            Self::Shared => "shared",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -122,8 +161,15 @@ pub struct ProcessOverrides {
 
 impl Recipe {
     pub fn parse_toml(input: &str) -> Result<Self> {
-        let recipe: Self =
-            toml::from_str(input).map_err(|e| PhotonError::InvalidRecipe(e.to_string()))?;
+        let recipe: Self = toml::from_str(input).map_err(|e| {
+            let mut msg = e.to_string();
+            if input.contains("[meta]") && input.contains("exe_rel") {
+                msg.push_str(
+                    " (this looks like a community recipe template; use `photon recipe validate-all <dir>` or `photon recipe apply <id> --game-dir <dir>`)",
+                );
+            }
+            PhotonError::InvalidRecipe(msg)
+        })?;
         recipe.validate()?;
         Ok(recipe)
     }

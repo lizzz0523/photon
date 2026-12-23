@@ -519,20 +519,30 @@ pub fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
             " Global: [1-4/Tab] Switch tab  [R] Refresh  [?] Help  [q/Esc] Quit",
         ));
         footer_lines.push(Line::from(
-            " Recipes: [j/k] Select  [h] HUD  [i] Init  [r/Enter] Run  [s] Snapshot  [d] Snapshots",
+            " Recipes: [j/k] Select  [h] HUD  [i] Init (skip deps)  [r/Enter] Run  [s] Snapshot  [d] Snapshots",
         ));
         footer_lines.push(Line::from(
             " Snapshots: [j/k] Select  [c] Create  [Enter/r] Restore (y)  [x] Delete (y)  [R] Refresh",
         ));
-    } else if state.tab == Tab::Snapshots {
-        footer_lines.push(Line::from(
-            " [j/k] Move  [c] Create  [Enter/r] Restore (y)  [x] Delete (y)  [R] Refresh  [?] Help  [q] Quit",
-        ));
     } else {
-        footer_lines.push(Line::from(format!(
-            " HUD: {} | [j/k] Move  [Enter/r] Run  [h] HUD  [s] Snap  [R] Refresh  [?] Help  [q] Quit",
-            state.hud_override.label()
-        )));
+        match state.tab {
+            Tab::Recipes => {
+                footer_lines.push(Line::from(format!(
+                    " HUD: {} | [j/k] Move  [Enter/r] Run  [h] HUD  [i] Init(no-deps)  [s] Snap  [d] Snaps  [R] Refresh  [?] Help  [q] Quit",
+                    state.hud_override.label()
+                )));
+            }
+            Tab::Snapshots => {
+                footer_lines.push(Line::from(
+                    " [j/k] Move  [c] Create  [Enter/r] Restore (y)  [x] Delete (y)  [R] Refresh  [?] Help  [q] Quit",
+                ));
+            }
+            Tab::Engines | Tab::Doctor => {
+                footer_lines.push(Line::from(
+                    " [1-4/Tab] Switch tab  [R] Refresh  [?] Help  [q] Quit",
+                ));
+            }
+        }
     }
     let footer = Paragraph::new(footer_lines).wrap(Wrap { trim: false });
     frame.render_widget(footer, chunks[2]);
@@ -562,9 +572,13 @@ fn draw_recipes(frame: &mut Frame<'_>, area: ratatui::layout::Rect, state: &AppS
                 .as_deref()
                 .map(|v| format!("({v})"))
                 .unwrap_or_default();
+            let backend_col = format!("{}{}", r.graphics.backend.as_str(), ver);
             let line = format!(
-                "{:<24}  wine={:<18}  backend={:?}{:<8}  arch={:?}",
-                r.game.id, r.engine.wine, r.graphics.backend, ver, r.prefix.arch
+                "{:<24}  wine={:<18}  backend={:<14}  arch={}",
+                r.game.id,
+                r.engine.wine,
+                backend_col,
+                r.prefix.arch.as_str()
             );
             ListItem::new(line)
         })
@@ -681,8 +695,12 @@ fn draw_snapshots(frame: &mut Frame<'_>, area: ratatui::layout::Rect, state: &Ap
         .map(|s| {
             let note = s.note.as_deref().unwrap_or("");
             ListItem::new(format!(
-                "{:<24} created={} wine={} backend={} {note}",
-                s.id, s.created_at_unix, s.prefix.wine_id, s.prefix.backend
+                "{:<24} created={} wine={} backend={} arch={} {note}",
+                s.id,
+                s.created_at_unix,
+                s.prefix.wine_id,
+                s.prefix.backend,
+                s.prefix.arch.as_str()
             ))
         })
         .collect();
@@ -857,12 +875,25 @@ fn execute_tui_action(
             Ok(())
         }
         TuiAction::Init { path } => {
-            match Recipe::from_file(&path)
-                .and_then(|r| init_recipe_prefix_with_deps(paths, &r, true))
-            {
-                Ok(s) => {
+            match Recipe::from_file(&path).and_then(|r| {
+                let deps = r.prefix.deps.clone();
+                init_recipe_prefix_with_deps(paths, &r, true).map(|s| (s, deps))
+            }) {
+                Ok((s, deps)) => {
                     state.refresh(paths);
-                    state.status = format!("Initialized '{}' (pfx={})", s.game_id, s.prefix_dir.display());
+                    let mut msg = format!(
+                        "Initialized '{}' (pfx={})",
+                        s.game_id,
+                        s.prefix_dir.display()
+                    );
+                    if !deps.is_empty() {
+                        msg.push_str(&format!(
+                            " (deps skipped; run: photon prefix deps install {} {})",
+                            s.game_id,
+                            deps.join(" ")
+                        ));
+                    }
+                    state.status = msg;
                 }
                 Err(err) => {
                     state.status = format!("Init failed: {err}");
@@ -1180,12 +1211,18 @@ mod tests {
         assert!(recipes_txt.contains("Photon"));
         assert!(recipes_txt.contains("unigine-heaven"));
         assert!(recipes_txt.contains("sikarugir-10.0_8"));
+        assert!(recipes_txt.contains("[i] Init(no-deps)"));
+        assert!(recipes_txt.contains("[d] Snaps"));
+        assert!(recipes_txt.contains("backend=dxmt(v0.81)"));
+        assert!(recipes_txt.contains("arch=win64"));
 
         state.tab = Tab::Engines;
         terminal.draw(|f| draw_ui(f, &state)).unwrap();
         let engines_txt = buffer_text(&terminal);
         assert!(engines_txt.contains("msync=true"));
         assert!(engines_txt.contains("metal_view=true"));
+        assert!(!engines_txt.contains("HUD:"));
+        assert!(!engines_txt.contains("[Enter/r] Run"));
 
         state.tab = Tab::Snapshots;
         state.handle_key(key(KeyCode::Enter));
@@ -1193,12 +1230,15 @@ mod tests {
         let snaps_txt = buffer_text(&terminal);
         assert!(snaps_txt.contains("clean-baseline"));
         assert!(snaps_txt.contains("Press 'y' to confirm"));
+        assert!(snaps_txt.contains("arch=wow64"));
 
         state.pending_confirm = None;
         state.tab = Tab::Doctor;
         terminal.draw(|f| draw_ui(f, &state)).unwrap();
         let doctor_txt = buffer_text(&terminal);
         assert!(doctor_txt.contains("[PASS] rosetta2: available"));
+        assert!(!doctor_txt.contains("HUD:"));
+        assert!(!doctor_txt.contains("[Enter/r] Run"));
     }
 
     #[test]

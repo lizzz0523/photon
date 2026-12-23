@@ -1323,4 +1323,41 @@ fn cli_lists_and_shows_help_for_tui_command() {
     let tui_help = photon_cmd(tmp.path()).args(["tui", "--help"]).output().unwrap();
     assert!(tui_help.status.success());
     assert!(String::from_utf8_lossy(&tui_help.stdout).contains("interactive terminal UI"));
+
+    let init_help = photon_cmd(tmp.path()).args(["init", "--help"]).output().unwrap();
+    assert!(init_help.status.success());
+    assert!(String::from_utf8_lossy(&init_help.stdout).contains("--recreate"));
+
+    let install_help = photon_cmd(tmp.path())
+        .args(["engine", "install", "--help"])
+        .output()
+        .unwrap();
+    assert!(install_help.status.success());
+    assert!(String::from_utf8_lossy(&install_help.stdout).contains("1..=16"));
+
+    // Missing recipe ID prints clear hint referencing config/recipes/<id>.toml
+    let missing = photon_cmd(tmp.path())
+        .args(["recipe", "validate", "no-such-game"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("no-such-game.toml"),
+        "stderr: {}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+
+    // Passing a community recipe template to `recipe validate` gives a helpful hint
+    let tmpl_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("recipes/benchmarks/unigine-heaven.toml");
+    let bad_val = photon_cmd(tmp.path())
+        .args(["recipe", "validate"])
+        .arg(&tmpl_path)
+        .output()
+        .unwrap();
+    assert!(!bad_val.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_val.stderr).contains("community recipe template"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_val.stderr)
+    );
 }
