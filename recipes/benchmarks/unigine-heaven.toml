@@ -37,4 +37,3 @@ hud = true
 [prefix]
 arch = "wow64"
 mode = "exclusive"
-headless_safe = true

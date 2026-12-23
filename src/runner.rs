@@ -1421,6 +1421,53 @@ mod tests {
         assert!(resolve_winedebug("bogus").is_err());
     }
 
+    #[test]
+    fn headless_safe_defaults_off_and_is_opt_in_for_runtime_overrides() {
+        let tmp = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(tmp.path()), None, None, None, None).unwrap();
+        let backend = DxmtBackend::new("v0.81".to_string(), tmp.path().to_path_buf());
+        let opts = RunOptions::default();
+
+        let mut recipe = base_recipe(SyncMode::Auto, false);
+        recipe.prefix.headless_safe = false;
+        let plan_default = build_launch_plan(
+            &paths,
+            &recipe,
+            &mock_wine(true, true),
+            &backend,
+            mock_targets(),
+            &opts,
+        )
+        .unwrap();
+        let ov_default = plan_default
+            .env
+            .get("WINEDLLOVERRIDES")
+            .map(String::as_str)
+            .unwrap_or("");
+        assert!(ov_default.contains("winemenubuilder.exe=d"), "got: {ov_default}");
+        assert!(ov_default.contains("d3d11="), "got: {ov_default}");
+        assert!(!ov_default.contains("mscoree=d"), "got: {ov_default}");
+        assert!(!ov_default.contains("mshtml=d"), "got: {ov_default}");
+
+        recipe.prefix.headless_safe = true;
+        let plan_headless = build_launch_plan(
+            &paths,
+            &recipe,
+            &mock_wine(true, true),
+            &backend,
+            mock_targets(),
+            &opts,
+        )
+        .unwrap();
+        let ov_headless = plan_headless
+            .env
+            .get("WINEDLLOVERRIDES")
+            .map(String::as_str)
+            .unwrap_or("");
+        assert!(ov_headless.contains("mscoree=d"), "got: {ov_headless}");
+        assert!(ov_headless.contains("mshtml=d"), "got: {ov_headless}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn executes_nonzero_exit_and_shared_mode_wineserver_wait() {

@@ -84,31 +84,16 @@ pub enum GraphicsBackendKind {
     Builtin,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PrefixConfig {
     #[serde(default)]
     pub arch: PrefixArch,
     #[serde(default)]
     pub mode: PrefixMode,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub headless_safe: bool,
     #[serde(default)]
     pub deps: Vec<String>,
-}
-
-impl Default for PrefixConfig {
-    fn default() -> Self {
-        Self {
-            arch: PrefixArch::default(),
-            mode: PrefixMode::default(),
-            headless_safe: default_true(),
-            deps: Vec::new(),
-        }
-    }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -422,7 +407,7 @@ hud = true
 [prefix]
 arch = "wow64"
 mode = "shared"
-headless_safe = false
+headless_safe = true
 
 [env]
 WINEDLLOVERRIDES = "d3dcompiler_47=n,b"
@@ -454,7 +439,7 @@ WINEDLLOVERRIDES = "d3dcompiler_47=n,b"
         assert!(recipe.graphics.hud);
         assert_eq!(recipe.prefix.arch, PrefixArch::Wow64);
         assert_eq!(recipe.prefix.mode, PrefixMode::Shared);
-        assert!(!recipe.prefix.headless_safe);
+        assert!(recipe.prefix.headless_safe);
         assert_eq!(
             recipe.env.get("WINEDLLOVERRIDES").map(String::as_str),
             Some("d3dcompiler_47=n,b")
@@ -499,7 +484,7 @@ backend = "builtin"
         assert_eq!(recipe.graphics.version, None);
         assert_eq!(recipe.prefix.arch, PrefixArch::Win64);
         assert_eq!(recipe.prefix.mode, PrefixMode::Exclusive);
-        assert!(recipe.prefix.headless_safe);
+        assert!(!recipe.prefix.headless_safe);
         assert!(recipe.game.args.is_empty());
         assert!(recipe.env.is_empty());
     }
