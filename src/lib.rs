@@ -9,3 +9,4 @@ pub mod paths;
 pub mod prefix;
 pub mod recipe;
 pub mod runner;
+pub mod tui;

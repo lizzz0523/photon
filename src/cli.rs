@@ -28,6 +28,7 @@ use crate::prefix::{
 };
 use crate::recipe::{GraphicsBackendKind, Recipe, validate_game_id};
 use crate::runner::{RunOptions, install_signal_handler, run_recipe};
+use crate::tui::run_tui;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -103,6 +104,9 @@ pub enum Commands {
         #[command(subcommand)]
         command: CacheCommands,
     },
+
+    /// Launch the interactive terminal UI
+    Tui,
 }
 
 #[derive(Debug, Subcommand)]
@@ -672,6 +676,10 @@ pub fn run() -> Result<()> {
                 report.removed_entries, report.freed_bytes
             );
             Ok(())
+        }
+        Commands::Tui => {
+            let paths = PhotonPaths::resolve()?;
+            run_tui(&paths)
         }
         Commands::Init { recipe, skip_deps } => {
             let paths = PhotonPaths::resolve()?;

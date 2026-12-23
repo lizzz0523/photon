@@ -131,7 +131,9 @@ impl D3dMetalEngine {
     }
 
     pub fn external_available(&self) -> bool {
-        self.external_dir.is_dir() && self.wine_x64_dir.is_dir()
+        self.external_dir.join("D3DMetal.framework").is_dir()
+            && self.external_dir.join("libd3dshared.dylib").is_file()
+            && self.wine_x64_dir.is_dir()
     }
 }
 

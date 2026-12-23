@@ -1096,3 +1096,15 @@ headless_safe = true
     // External GPTK directory MUST remain completely untouched!
     assert!(gptk.join("redist/lib/external/libd3dshared.dylib").is_file());
 }
+
+#[test]
+fn cli_lists_and_shows_help_for_tui_command() {
+    let tmp = TempDir::new().unwrap();
+    let root_help = photon_cmd(tmp.path()).arg("--help").output().unwrap();
+    assert!(root_help.status.success());
+    assert!(String::from_utf8_lossy(&root_help.stdout).contains("tui"));
+
+    let tui_help = photon_cmd(tmp.path()).args(["tui", "--help"]).output().unwrap();
+    assert!(tui_help.status.success());
+    assert!(String::from_utf8_lossy(&tui_help.stdout).contains("interactive terminal UI"));
+}

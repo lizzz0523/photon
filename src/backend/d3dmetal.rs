@@ -60,7 +60,7 @@ fn replace_with_symlink(src: &Path, dst: &Path, backup_existing: bool) -> Result
                         .unwrap_or("file")
                 );
                 let bak_path = dst.with_file_name(bak_name);
-                if !bak_path.exists() {
+                if fs::symlink_metadata(&bak_path).is_err() {
                     fs::copy(dst, &bak_path).map_err(|source| PhotonError::Io {
                         path: bak_path.clone(),
                         source,
