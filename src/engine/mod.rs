@@ -12,10 +12,20 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::error::{PhotonError, Result};
-use crate::paths::PhotonPaths;
+use crate::paths::{PhotonPaths, absolutize_if_relative};
 use crate::recipe::validate_id;
 
 pub const ENGINE_MANIFEST: &str = "engine.toml";
+
+pub const KNOWN_D3DMETAL_DLLS: [&str; 7] = [
+    "d3d12.dll",
+    "d3d11.dll",
+    "d3d10.dll",
+    "d3d10core.dll",
+    "dxgi.dll",
+    "nvapi64.dll",
+    "atidxx64.dll",
+];
 
 pub const DXMT_REQUIRED_MACDRV_SYMBOLS: [&str; 4] = [
     "macdrv_functions",
@@ -29,6 +39,7 @@ pub const DXMT_REQUIRED_MACDRV_SYMBOLS: [&str; 4] = [
 pub enum EngineKind {
     Wine,
     Dxmt,
+    D3dmetal,
 }
 
 impl EngineKind {
@@ -36,6 +47,7 @@ impl EngineKind {
         match self {
             Self::Wine => "wine",
             Self::Dxmt => "dxmt",
+            Self::D3dmetal => "d3dmetal",
         }
     }
 }
@@ -97,6 +109,29 @@ impl DxmtEngine {
 
     pub fn root_path(&self, paths: &PhotonPaths) -> PathBuf {
         join_rel(&self.engine_dir(paths), &self.root)
+    }
+}
+
+/// Externally mounted D3DMetal (GPTK) reference metadata.
+/// Photon stores ONLY this manifest — never copies or redistributes Apple binaries.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct D3dMetalEngine {
+    pub id: String,
+    pub kind: EngineKind,
+    pub version: String,
+    pub source_path: PathBuf,
+    pub external_dir: PathBuf,
+    pub wine_x64_dir: PathBuf,
+    pub dll_files: Vec<String>,
+}
+
+impl D3dMetalEngine {
+    pub fn engine_dir(&self, paths: &PhotonPaths) -> PathBuf {
+        paths.engines_d3dmetal_dir().join(&self.id)
+    }
+
+    pub fn external_available(&self) -> bool {
+        self.external_dir.is_dir() && self.wine_x64_dir.is_dir()
     }
 }
 
@@ -755,6 +790,140 @@ pub fn list_dxmt_engines(paths: &PhotonPaths) -> Result<Vec<DxmtEngine>> {
     list_engines_in(&paths.engines_dxmt_dir())
 }
 
+/// Discover `(external_dir, wine_x64_dir, dll_files)` inside a user-supplied GPTK directory.
+/// Supports `<root>/redist/lib`, `<root>/lib`, and direct `<root>` layouts.
+pub fn discover_d3dmetal_dirs(root: &Path) -> Result<(PathBuf, PathBuf, Vec<String>)> {
+    let candidates = [root.join("redist/lib"), root.join("lib"), root.to_path_buf()];
+    let mut diagnostics = Vec::new();
+
+    for base in candidates {
+        let external_dir = base.join("external");
+        let wine_x64_dir = base.join("wine/x86_64-windows");
+
+        let has_framework = external_dir.join("D3DMetal.framework").is_dir();
+        let has_shared = external_dir.join("libd3dshared.dylib").is_file();
+        let has_wine_dir = wine_x64_dir.is_dir();
+
+        if has_framework && has_shared && has_wine_dir {
+            let mut dll_files = Vec::new();
+            for dll in KNOWN_D3DMETAL_DLLS {
+                if wine_x64_dir.join(dll).is_file() {
+                    dll_files.push(dll.to_string());
+                }
+            }
+            let has_core = dll_files.iter().any(|d| d == "d3d12.dll" || d == "d3d11.dll");
+            if has_core {
+                return Ok((external_dir, wine_x64_dir, dll_files));
+            }
+            diagnostics.push(format!(
+                "{}: missing d3d12.dll or d3d11.dll in {}",
+                base.display(),
+                wine_x64_dir.display()
+            ));
+        } else {
+            let mut missing = Vec::new();
+            if !has_framework {
+                missing.push("external/D3DMetal.framework");
+            }
+            if !has_shared {
+                missing.push("external/libd3dshared.dylib");
+            }
+            if !has_wine_dir {
+                missing.push("wine/x86_64-windows");
+            }
+            diagnostics.push(format!("{}: missing {}", base.display(), missing.join(", ")));
+        }
+    }
+
+    Err(PhotonError::InvalidRecipe(format!(
+        "could not locate a valid D3DMetal (GPTK) layout inside {} (checked: {})",
+        root.display(),
+        diagnostics.join("; ")
+    )))
+}
+
+/// Import an external D3DMetal (GPTK) directory by writing ONLY `engine.toml` metadata.
+/// Zero Apple closed-source binaries are copied into Photon's data directory.
+pub fn import_d3dmetal(
+    paths: &PhotonPaths,
+    id: &str,
+    source_path: &Path,
+) -> Result<D3dMetalEngine> {
+    validate_engine_id(id)?;
+    paths.ensure_dirs()?;
+
+    let pool = paths.engines_d3dmetal_dir();
+    let dst = pool.join(id);
+    if fs::symlink_metadata(&dst).is_ok() {
+        return Err(PhotonError::EngineAlreadyExists {
+            kind: "d3dmetal".to_string(),
+            id: id.to_string(),
+        });
+    }
+
+    let abs_source = absolutize_if_relative(source_path)?;
+    if !abs_source.is_dir() {
+        return Err(PhotonError::Io {
+            path: abs_source,
+            source: std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "D3DMetal source directory not found",
+            ),
+        });
+    }
+
+    let (external_dir, wine_x64_dir, dll_files) = discover_d3dmetal_dirs(&abs_source)?;
+    let engine = D3dMetalEngine {
+        id: id.to_string(),
+        kind: EngineKind::D3dmetal,
+        version: id.to_string(),
+        source_path: abs_source,
+        external_dir,
+        wine_x64_dir,
+        dll_files,
+    };
+
+    let staging = unique_staging_path(&pool, id);
+    fs::create_dir_all(&staging).map_err(|source| PhotonError::Io {
+        path: staging.clone(),
+        source,
+    })?;
+    if let Err(err) = write_toml_file(&staging.join(ENGINE_MANIFEST), &engine) {
+        let _ = remove_dir_force(&staging);
+        return Err(err);
+    }
+
+    if fs::symlink_metadata(&dst).is_ok() {
+        let _ = remove_dir_force(&staging);
+        return Err(PhotonError::EngineAlreadyExists {
+            kind: "d3dmetal".to_string(),
+            id: id.to_string(),
+        });
+    }
+    fs::rename(&staging, &dst).map_err(|source| {
+        let _ = remove_dir_force(&staging);
+        PhotonError::Io { path: dst, source }
+    })?;
+
+    Ok(engine)
+}
+
+pub fn load_d3dmetal_engine(paths: &PhotonPaths, id: &str) -> Result<D3dMetalEngine> {
+    validate_engine_id(id)?;
+    let manifest = paths.engines_d3dmetal_dir().join(id).join(ENGINE_MANIFEST);
+    if !manifest.is_file() {
+        return Err(PhotonError::EngineNotFound {
+            kind: "d3dmetal".to_string(),
+            id: id.to_string(),
+        });
+    }
+    read_toml_file(&manifest)
+}
+
+pub fn list_d3dmetal_engines(paths: &PhotonPaths) -> Result<Vec<D3dMetalEngine>> {
+    list_engines_in(&paths.engines_d3dmetal_dir())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineInspection {
     pub kind: EngineKind,
@@ -785,6 +954,7 @@ fn overlay_matches_engine(overlay_dir: &Path, name: &str, kind: EngineKind, id: 
             return match kind {
                 EngineKind::Wine => wine_id == Some(id),
                 EngineKind::Dxmt => backend_key == Some(format!("dxmt-{id}").as_str()),
+                EngineKind::D3dmetal => backend_key == Some(format!("d3dmetal-{id}").as_str()),
             };
         }
     }
@@ -793,6 +963,7 @@ fn overlay_matches_engine(overlay_dir: &Path, name: &str, kind: EngineKind, id: 
     match kind {
         EngineKind::Wine => name.starts_with(&format!("{id}__")),
         EngineKind::Dxmt => name.ends_with(&format!("__dxmt-{id}")),
+        EngineKind::D3dmetal => name.ends_with(&format!("__d3dmetal-{id}")),
     }
 }
 
@@ -831,6 +1002,9 @@ fn find_referencing_prefixes(paths: &PhotonPaths, kind: EngineKind, id: &str) ->
                     EngineKind::Wine => meta.wine_id == id,
                     EngineKind::Dxmt => {
                         meta.backend == "dxmt" && meta.backend_version.as_deref() == Some(id)
+                    }
+                    EngineKind::D3dmetal => {
+                        meta.backend == "d3dmetal" && meta.backend_version.as_deref() == Some(id)
                     }
                 };
                 if hit {
@@ -872,11 +1046,30 @@ pub fn inspect_dxmt_engine(paths: &PhotonPaths, id: &str) -> Result<EngineInspec
     })
 }
 
+pub fn inspect_d3dmetal_engine(paths: &PhotonPaths, id: &str) -> Result<EngineInspection> {
+    let e = load_d3dmetal_engine(paths, id)?;
+    let status = if e.external_available() {
+        format!("external: {}", e.source_path.display())
+    } else {
+        format!("external (UNMOUNTED): {}", e.source_path.display())
+    };
+    Ok(EngineInspection {
+        kind: EngineKind::D3dmetal,
+        id: e.id.clone(),
+        version: e.version,
+        root: status,
+        sha256: None,
+        overlays: find_referencing_overlays(paths, EngineKind::D3dmetal, &e.id),
+        prefixes: find_referencing_prefixes(paths, EngineKind::D3dmetal, &e.id),
+    })
+}
+
 pub fn remove_engine(paths: &PhotonPaths, kind: EngineKind, id: &str, force: bool) -> Result<()> {
     validate_engine_id(id)?;
     let engine_dir = match kind {
         EngineKind::Wine => paths.engines_wine_dir().join(id),
         EngineKind::Dxmt => paths.engines_dxmt_dir().join(id),
+        EngineKind::D3dmetal => paths.engines_d3dmetal_dir().join(id),
     };
     if fs::symlink_metadata(&engine_dir).is_err() {
         return Err(PhotonError::EngineNotFound {
@@ -1142,5 +1335,48 @@ mod tests {
         // Clean up read-only source via remove_dir_force
         remove_dir_force(&src).expect("remove readonly src");
         assert!(!src.exists());
+    }
+
+    #[test]
+    fn import_d3dmetal_supports_all_layouts_and_copies_no_binaries() {
+        let home = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None).unwrap();
+
+        for (id, rel_base) in [
+            ("gptk-redist", "redist/lib"),
+            ("gptk-lib", "lib"),
+            ("gptk-direct", ""),
+        ] {
+            let src = TempDir::new().unwrap();
+            let base = if rel_base.is_empty() {
+                src.path().to_path_buf()
+            } else {
+                src.path().join(rel_base)
+            };
+            fs::create_dir_all(base.join("external/D3DMetal.framework")).unwrap();
+            fs::write(base.join("external/libd3dshared.dylib"), b"dylib").unwrap();
+            fs::create_dir_all(base.join("wine/x86_64-windows")).unwrap();
+            fs::write(base.join("wine/x86_64-windows/d3d12.dll"), b"d3d12").unwrap();
+            fs::write(base.join("wine/x86_64-windows/d3d11.dll"), b"d3d11").unwrap();
+            fs::write(base.join("wine/x86_64-windows/dxgi.dll"), b"dxgi").unwrap();
+
+            let imported = import_d3dmetal(&paths, id, src.path()).unwrap();
+            assert_eq!(imported.kind, EngineKind::D3dmetal);
+            assert_eq!(imported.dll_files, vec!["d3d12.dll", "d3d11.dll", "dxgi.dll"]);
+            assert!(imported.external_available());
+
+            // Must contain ONLY engine.toml — zero copied Apple binaries!
+            let entries: Vec<String> = fs::read_dir(imported.engine_dir(&paths))
+                .unwrap()
+                .filter_map(std::result::Result::ok)
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            assert_eq!(entries, vec!["engine.toml"]);
+        }
+
+        // Incomplete directory must fail clearly
+        let incomplete = TempDir::new().unwrap();
+        let err = import_d3dmetal(&paths, "bad-gptk", incomplete.path()).unwrap_err();
+        assert!(matches!(err, PhotonError::InvalidRecipe(_)));
     }
 }

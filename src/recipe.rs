@@ -80,6 +80,7 @@ pub struct GraphicsConfig {
 #[serde(rename_all = "lowercase")]
 pub enum GraphicsBackendKind {
     Dxmt,
+    D3dmetal,
     Builtin,
 }
 
@@ -173,7 +174,15 @@ impl Recipe {
             )));
         }
 
-        if self.graphics.backend == GraphicsBackendKind::Dxmt {
+        if matches!(
+            self.graphics.backend,
+            GraphicsBackendKind::Dxmt | GraphicsBackendKind::D3dmetal
+        ) {
+            let backend_name = match self.graphics.backend {
+                GraphicsBackendKind::Dxmt => "dxmt",
+                GraphicsBackendKind::D3dmetal => "d3dmetal",
+                GraphicsBackendKind::Builtin => "builtin",
+            };
             let version = self
                 .graphics
                 .version
@@ -181,9 +190,9 @@ impl Recipe {
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| {
-                    PhotonError::InvalidRecipe(
-                        "graphics.version is required when graphics.backend = \"dxmt\"".to_string(),
-                    )
+                    PhotonError::InvalidRecipe(format!(
+                        "graphics.version is required when graphics.backend = \"{backend_name}\""
+                    ))
                 })?;
             if !validate_id(version) {
                 return Err(PhotonError::InvalidRecipe(format!(

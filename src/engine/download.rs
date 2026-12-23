@@ -1025,6 +1025,12 @@ pub fn install_engine(
     let target_dir = match kind {
         EngineKind::Wine => paths.engines_wine_dir().join(id),
         EngineKind::Dxmt => paths.engines_dxmt_dir().join(id),
+        EngineKind::D3dmetal => {
+            return Err(PhotonError::InvalidRecipe(
+                "D3DMetal (GPTK) cannot be downloaded; use `photon engine import d3dmetal --id <id> --path <gptk_dir>`"
+                    .to_string(),
+            ));
+        }
     };
     if fs::symlink_metadata(&target_dir).is_ok() {
         return Err(PhotonError::EngineAlreadyExists {
@@ -1124,6 +1130,12 @@ pub fn install_engine(
             }
             EngineKind::Dxmt => {
                 register_dxmt_with_sha256(paths, id, &source_root, Some(&outcome.sha256))?.version
+            }
+            EngineKind::D3dmetal => {
+                return Err(PhotonError::InvalidRecipe(
+                    "D3DMetal (GPTK) cannot be downloaded; use `photon engine import d3dmetal`"
+                        .to_string(),
+                ));
             }
         };
         Ok(version)

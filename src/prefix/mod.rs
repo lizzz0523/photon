@@ -398,6 +398,7 @@ pub fn ensure_base_prefix(
 fn check_prefix_metadata_match(existing: &PrefixMetadata, recipe: &Recipe) -> Result<()> {
     let expected_backend = match recipe.graphics.backend {
         GraphicsBackendKind::Dxmt => "dxmt",
+        GraphicsBackendKind::D3dmetal => "d3dmetal",
         GraphicsBackendKind::Builtin => "builtin",
     };
 
@@ -596,6 +597,17 @@ pub fn reset_prefix(paths: &PhotonPaths, game_id: &str) -> Result<PathBuf> {
             Box::new(crate::backend::dxmt::DxmtBackend::new(
                 dxmt_engine.id.clone(),
                 dxmt_engine.root_path(paths),
+            ))
+        }
+        "d3dmetal" => {
+            let ver = meta.backend_version.as_deref().ok_or_else(|| {
+                PhotonError::InvalidRecipe(format!(
+                    "prefix '{game_id}' specifies backend=d3dmetal without backend_version"
+                ))
+            })?;
+            let d3dmetal_engine = crate::engine::load_d3dmetal_engine(paths, ver)?;
+            Box::new(crate::backend::d3dmetal::D3dMetalBackend::new(
+                d3dmetal_engine,
             ))
         }
         other => {

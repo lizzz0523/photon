@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::engine::{ENGINE_MANIFEST, load_dxmt_engine, load_wine_engine};
+use crate::engine::{ENGINE_MANIFEST, load_d3dmetal_engine, load_dxmt_engine, load_wine_engine};
 use crate::paths::PhotonPaths;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,13 +297,14 @@ fn dir_ids(dir: &Path) -> Vec<String> {
 pub fn check_engines(paths: &PhotonPaths) -> CheckItem {
     let wine_ids = dir_ids(&paths.engines_wine_dir());
     let dxmt_ids = dir_ids(&paths.engines_dxmt_dir());
+    let d3dmetal_ids = dir_ids(&paths.engines_d3dmetal_dir());
 
-    if wine_ids.is_empty() && dxmt_ids.is_empty() {
+    if wine_ids.is_empty() && dxmt_ids.is_empty() && d3dmetal_ids.is_empty() {
         return CheckItem {
             name: "engines",
             status: CheckStatus::Warn,
             detail: format!(
-                "no engines registered yet (0 wine, 0 dxmt under {})",
+                "no engines registered yet (0 wine, 0 dxmt, 0 d3dmetal under {})",
                 paths.engines_dir().display()
             ),
         };
@@ -345,14 +346,31 @@ pub fn check_engines(paths: &PhotonPaths) -> CheckItem {
         }
     }
 
+    for id in &d3dmetal_ids {
+        match load_d3dmetal_engine(paths, id) {
+            Ok(m) => {
+                if !m.source_path.is_dir() || !m.external_available() {
+                    issues.push(format!(
+                        "d3dmetal:{id} external path unmounted or missing ({})",
+                        m.source_path.display()
+                    ));
+                }
+            }
+            Err(err) => {
+                issues.push(format!("d3dmetal:{id} invalid manifest ({err})"));
+            }
+        }
+    }
+
     if issues.is_empty() {
         CheckItem {
             name: "engines",
             status: CheckStatus::Pass,
             detail: format!(
-                "{} wine, {} dxmt registered and verified",
+                "{} wine, {} dxmt, {} d3dmetal registered and verified",
                 wine_ids.len(),
-                dxmt_ids.len()
+                dxmt_ids.len(),
+                d3dmetal_ids.len()
             ),
         }
     } else {
@@ -360,9 +378,10 @@ pub fn check_engines(paths: &PhotonPaths) -> CheckItem {
             name: "engines",
             status: CheckStatus::Fail,
             detail: format!(
-                "{} wine, {} dxmt registered with issues: {}",
+                "{} wine, {} dxmt, {} d3dmetal registered with issues: {}",
                 wine_ids.len(),
                 dxmt_ids.len(),
+                d3dmetal_ids.len(),
                 issues.join("; ")
             ),
         }
@@ -450,6 +469,34 @@ mod tests {
         let broken = check_engines(&paths);
         assert_eq!(broken.status, CheckStatus::Fail);
         assert!(broken.detail.contains("bad-wine"));
+    }
+
+    #[test]
+    fn check_engines_detects_unmounted_d3dmetal_external_path() {
+        let tmp = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(tmp.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+
+        let d3d_dir = paths.engines_d3dmetal_dir().join("gptk2");
+        fs::create_dir_all(&d3d_dir).unwrap();
+        write_toml_file(
+            &d3d_dir.join(ENGINE_MANIFEST),
+            &crate::engine::D3dMetalEngine {
+                id: "gptk2".to_string(),
+                kind: EngineKind::D3dmetal,
+                version: "gptk2".to_string(),
+                source_path: tmp.path().join("unmounted-gptk"),
+                external_dir: tmp.path().join("unmounted-gptk/external"),
+                wine_x64_dir: tmp.path().join("unmounted-gptk/wine/x86_64-windows"),
+                dll_files: vec!["d3d12.dll".to_string()],
+            },
+        )
+        .unwrap();
+
+        let item = check_engines(&paths);
+        assert_eq!(item.status, CheckStatus::Fail);
+        assert!(item.detail.contains("d3dmetal:gptk2"));
+        assert!(item.detail.contains("unmounted"));
     }
 
     #[test]

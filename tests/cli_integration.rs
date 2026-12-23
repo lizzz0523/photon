@@ -955,3 +955,144 @@ fn loopback_community_recipes_http_sync_apply_and_tamper_rejection() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn d3dmetal_external_import_dry_run_inspect_and_safe_remove() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("photon-home");
+
+    // Mock Wine engine with DXMT/D3DMetal Metal view support
+    let mock_wine = tmp.path().join("sika-src");
+    fs::create_dir_all(mock_wine.join("bin")).unwrap();
+    fs::create_dir_all(mock_wine.join("lib/wine/x86_64-unix")).unwrap();
+    fs::write(mock_wine.join("bin/wine"), b"wine").unwrap();
+    fs::write(mock_wine.join("bin/wineserver"), b"srv").unwrap();
+    fs::write(
+        mock_wine.join("lib/wine/x86_64-unix/winemac.so"),
+        b"macdrv_functions macdrv_view_create_metal_view macdrv_view_get_metal_layer macdrv_view_release_metal_view",
+    )
+    .unwrap();
+    assert!(
+        photon_cmd(&home)
+            .args(["engine", "register", "wine", "--id", "sikarugir-10.0_8", "--path"])
+            .arg(&mock_wine)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // Mock external GPTK directory
+    let gptk = tmp.path().join("mock-gptk");
+    fs::create_dir_all(gptk.join("redist/lib/external/D3DMetal.framework")).unwrap();
+    fs::write(gptk.join("redist/lib/external/libd3dshared.dylib"), b"dylib").unwrap();
+    fs::create_dir_all(gptk.join("redist/lib/wine/x86_64-windows")).unwrap();
+    fs::write(gptk.join("redist/lib/wine/x86_64-windows/d3d12.dll"), b"d3d12").unwrap();
+    fs::write(gptk.join("redist/lib/wine/x86_64-windows/d3d11.dll"), b"d3d11").unwrap();
+    fs::write(gptk.join("redist/lib/wine/x86_64-windows/dxgi.dll"), b"dxgi").unwrap();
+
+    // 1. import d3dmetal
+    let imp = photon_cmd(&home)
+        .args(["engine", "import", "d3dmetal", "--id", "gptk2", "--path"])
+        .arg(&gptk)
+        .output()
+        .unwrap();
+    assert!(imp.status.success(), "stderr: {}", String::from_utf8_lossy(&imp.stderr));
+    // Must store ONLY engine.toml
+    let entries: Vec<_> = fs::read_dir(home.join("data/engines/d3dmetal/gptk2"))
+        .unwrap()
+        .filter_map(std::result::Result::ok)
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].file_name(), "engine.toml");
+
+    // 2. list, inspect, doctor
+    let list = photon_cmd(&home).args(["engine", "list"]).output().unwrap();
+    assert!(list.status.success());
+    let list_txt = String::from_utf8_lossy(&list.stdout);
+    assert!(list_txt.contains("d3dmetal"));
+    assert!(list_txt.contains("gptk2"));
+    assert!(list_txt.contains("mounted"));
+
+    let inspect = photon_cmd(&home)
+        .args(["engine", "inspect", "d3dmetal", "gptk2"])
+        .output()
+        .unwrap();
+    assert!(inspect.status.success());
+    assert!(String::from_utf8_lossy(&inspect.stdout).contains("kind:     d3dmetal"));
+
+    let doctor = photon_cmd(&home).arg("doctor").output().unwrap();
+    assert!(doctor.status.success());
+    assert!(String::from_utf8_lossy(&doctor.stdout).contains("1 d3dmetal registered and verified"));
+
+    // 3. recipe validate + run --dry-run
+    let recipe_path = tmp.path().join("d3dmetal.toml");
+    fs::write(
+        &recipe_path,
+        r#"
+schema_version = 1
+[game]
+id = "gptk-game"
+exe = "game.exe"
+[engine]
+wine = "sikarugir-10.0_8"
+sync = "auto"
+[graphics]
+backend = "d3dmetal"
+version = "gptk2"
+hud = true
+[prefix]
+arch = "win64"
+mode = "exclusive"
+headless_safe = true
+"#,
+    )
+    .unwrap();
+    assert!(
+        photon_cmd(&home)
+            .args(["recipe", "validate"])
+            .arg(&recipe_path)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let dry = photon_cmd(&home)
+        .args(["run"])
+        .arg(&recipe_path)
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "stderr: {}", String::from_utf8_lossy(&dry.stderr));
+    let dry_txt = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_txt.contains("DYLD_FALLBACK_LIBRARY_PATH="));
+    assert!(dry_txt.contains("d3d11=n,b"));
+    assert!(dry_txt.contains("d3d12=n,b"));
+    assert!(dry_txt.contains("dxgi=n,b"));
+    assert!(dry_txt.contains("MTL_HUD_ENABLED=1"));
+
+    // 4. engine rm refused while in use, succeeds with --force (without touching external gptk!)
+    let pfx_dir = home.join("data/prefixes/gptk-game");
+    fs::create_dir_all(pfx_dir.join("pfx")).unwrap();
+    fs::write(
+        pfx_dir.join("prefix.toml"),
+        "game_id = \"gptk-game\"\nwine_id = \"sikarugir-10.0_8\"\nbackend = \"d3dmetal\"\nbackend_version = \"gptk2\"\narch = \"win64\"\nheadless_safe = true\n",
+    )
+    .unwrap();
+    let rm_refused = photon_cmd(&home)
+        .args(["engine", "rm", "d3dmetal", "gptk2"])
+        .output()
+        .unwrap();
+    assert!(!rm_refused.status.success());
+    assert!(String::from_utf8_lossy(&rm_refused.stderr).contains("in use"));
+
+    let rm_force = photon_cmd(&home)
+        .args(["engine", "rm", "d3dmetal", "gptk2", "--force"])
+        .output()
+        .unwrap();
+    assert!(rm_force.status.success());
+    assert!(!home.join("data/engines/d3dmetal/gptk2").exists());
+    // External GPTK directory MUST remain completely untouched!
+    assert!(gptk.join("redist/lib/external/libd3dshared.dylib").is_file());
+}

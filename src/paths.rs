@@ -106,6 +106,10 @@ impl PhotonPaths {
         self.engines_dir().join("dxmt")
     }
 
+    pub fn engines_d3dmetal_dir(&self) -> PathBuf {
+        self.engines_dir().join("d3dmetal")
+    }
+
     pub fn runtimes_dir(&self) -> PathBuf {
         self.data_dir.join("runtimes")
     }
@@ -174,6 +178,7 @@ impl PhotonPaths {
             self.engines_dir(),
             self.engines_wine_dir(),
             self.engines_dxmt_dir(),
+            self.engines_d3dmetal_dir(),
             self.runtimes_dir(),
             self.base_prefixes_dir(),
             self.prefixes_dir(),

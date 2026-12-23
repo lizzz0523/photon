@@ -1,9 +1,10 @@
 pub mod builtin;
+pub mod d3dmetal;
 pub mod dxmt;
 
 use std::path::Path;
 
-use crate::engine::{WineEngine, load_dxmt_engine};
+use crate::engine::{WineEngine, load_d3dmetal_engine, load_dxmt_engine};
 use crate::error::{PhotonError, Result};
 use crate::paths::PhotonPaths;
 use crate::recipe::{GraphicsBackendKind, PrefixArch, Recipe};
@@ -36,6 +37,21 @@ pub fn resolve_backend(paths: &PhotonPaths, recipe: &Recipe) -> Result<Box<dyn G
             let engine = load_dxmt_engine(paths, version)?;
             let root = engine.root_path(paths);
             Ok(Box::new(dxmt::DxmtBackend::new(engine.id, root)))
+        }
+        GraphicsBackendKind::D3dmetal => {
+            let version = recipe
+                .graphics
+                .version
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| {
+                    PhotonError::InvalidRecipe(
+                        "graphics.version is required when graphics.backend = \"d3dmetal\""
+                            .to_string(),
+                    )
+                })?;
+            let engine = load_d3dmetal_engine(paths, version)?;
+            Ok(Box::new(d3dmetal::D3dMetalBackend::new(engine)))
         }
     }
 }

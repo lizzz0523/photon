@@ -13,8 +13,9 @@ use crate::engine::catalog::list_catalog;
 use crate::engine::download::{DEFAULT_WORKERS, install_engine};
 use crate::engine::overlay::ensure_runtime_overlay;
 use crate::engine::{
-    EngineKind, inspect_dxmt_engine, inspect_wine_engine, list_dxmt_engines, list_wine_engines,
-    load_wine_engine, read_toml_file, register_dxmt, register_wine, remove_engine,
+    EngineKind, import_d3dmetal, inspect_d3dmetal_engine, inspect_dxmt_engine, inspect_wine_engine,
+    list_d3dmetal_engines, list_dxmt_engines, list_wine_engines, load_wine_engine, read_toml_file,
+    register_dxmt, register_wine, remove_engine,
 };
 use crate::error::{PhotonError, Result};
 use crate::paths::{PathMode, PhotonPaths};
@@ -149,7 +150,16 @@ pub enum EngineCommands {
         #[arg(long)]
         path: PathBuf,
     },
-    /// List registered Wine and DXMT engines
+    /// Import an external read-only engine reference (e.g. D3DMetal / GPTK; zero binary copy)
+    Import {
+        #[arg(value_enum)]
+        kind: ImportEngineKindArg,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        path: PathBuf,
+    },
+    /// List registered Wine, DXMT, and imported D3DMetal engines
     List,
     /// List verified catalog entries available for installation
     Available {
@@ -213,6 +223,12 @@ pub enum CacheCommands {
 pub enum EngineKindArg {
     Wine,
     Dxmt,
+    D3dmetal,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ImportEngineKindArg {
+    D3dmetal,
 }
 
 #[derive(Debug, Subcommand)]
@@ -451,7 +467,30 @@ pub fn run() -> Result<()> {
                         e.id, e.version, e.root, e.supports_64bit, e.supports_32bit,
                     );
                 }
+                EngineKindArg::D3dmetal => {
+                    return Err(PhotonError::InvalidRecipe(
+                        "use `photon engine import d3dmetal --id <id> --path <gptk_dir>` for external D3DMetal (GPTK) mounting".to_string(),
+                    ));
+                }
             }
+            Ok(())
+        }
+        Commands::Engine {
+            command:
+                EngineCommands::Import {
+                    kind: ImportEngineKindArg::D3dmetal,
+                    id,
+                    path,
+                },
+        } => {
+            let paths = PhotonPaths::resolve()?;
+            let e = import_d3dmetal(&paths, &id, &path)?;
+            println!(
+                "imported d3dmetal engine: id={} source={} dlls={} (external reference only; zero binaries copied)",
+                e.id,
+                e.source_path.display(),
+                e.dll_files.join(","),
+            );
             Ok(())
         }
         Commands::Engine {
@@ -460,13 +499,14 @@ pub fn run() -> Result<()> {
             let paths = PhotonPaths::resolve()?;
             let wines = list_wine_engines(&paths)?;
             let dxmts = list_dxmt_engines(&paths)?;
-            if wines.is_empty() && dxmts.is_empty() {
+            let d3dmetals = list_d3dmetal_engines(&paths)?;
+            if wines.is_empty() && dxmts.is_empty() && d3dmetals.is_empty() {
                 println!("no engines registered");
                 return Ok(());
             }
             for w in wines {
                 println!(
-                    "wine  {}  version={}  msync={}  esync={}  dxmt_metal_view={}  wow64={}  root={}",
+                    "wine      {}  version={}  msync={}  esync={}  dxmt_metal_view={}  wow64={}  root={}",
                     w.id,
                     w.version,
                     w.supports_msync,
@@ -478,8 +518,22 @@ pub fn run() -> Result<()> {
             }
             for d in dxmts {
                 println!(
-                    "dxmt  {}  version={}  64bit={}  32bit={}  root={}",
+                    "dxmt      {}  version={}  64bit={}  32bit={}  root={}",
                     d.id, d.version, d.supports_64bit, d.supports_32bit, d.root,
+                );
+            }
+            for m in d3dmetals {
+                let status = if m.external_available() {
+                    "mounted"
+                } else {
+                    "UNMOUNTED"
+                };
+                println!(
+                    "d3dmetal  {}  status={}  dlls={}  source={}",
+                    m.id,
+                    status,
+                    m.dll_files.join(","),
+                    m.source_path.display(),
                 );
             }
             Ok(())
@@ -490,6 +544,7 @@ pub fn run() -> Result<()> {
             let filter = kind.map(|k| match k {
                 EngineKindArg::Wine => EngineKind::Wine,
                 EngineKindArg::Dxmt => EngineKind::Dxmt,
+                EngineKindArg::D3dmetal => EngineKind::D3dmetal,
             });
             for entry in list_catalog(filter) {
                 println!(
@@ -518,6 +573,11 @@ pub fn run() -> Result<()> {
             let engine_kind = match kind {
                 EngineKindArg::Wine => EngineKind::Wine,
                 EngineKindArg::Dxmt => EngineKind::Dxmt,
+                EngineKindArg::D3dmetal => {
+                    return Err(PhotonError::InvalidRecipe(
+                        "D3DMetal (GPTK) cannot be downloaded; use `photon engine import d3dmetal --id <id> --path <gptk_dir>`".to_string(),
+                    ));
+                }
             };
             let summary = install_engine(
                 &paths,
@@ -546,6 +606,7 @@ pub fn run() -> Result<()> {
             let info = match kind {
                 EngineKindArg::Wine => inspect_wine_engine(&paths, &id)?,
                 EngineKindArg::Dxmt => inspect_dxmt_engine(&paths, &id)?,
+                EngineKindArg::D3dmetal => inspect_d3dmetal_engine(&paths, &id)?,
             };
             println!(
                 "kind:     {}\n\
@@ -580,6 +641,7 @@ pub fn run() -> Result<()> {
             let engine_kind = match kind {
                 EngineKindArg::Wine => EngineKind::Wine,
                 EngineKindArg::Dxmt => EngineKind::Dxmt,
+                EngineKindArg::D3dmetal => EngineKind::D3dmetal,
             };
             remove_engine(&paths, engine_kind, &id, force)?;
             println!("removed {} engine: {id}", engine_kind.as_str());
@@ -829,6 +891,7 @@ pub fn run() -> Result<()> {
             let backend_kind = match meta.backend.as_str() {
                 "builtin" => GraphicsBackendKind::Builtin,
                 "dxmt" => GraphicsBackendKind::Dxmt,
+                "d3dmetal" => GraphicsBackendKind::D3dmetal,
                 other => {
                     return Err(PhotonError::InvalidRecipe(format!(
                         "unknown backend '{other}' in prefix manifest for '{game_id}'"
@@ -922,6 +985,7 @@ fn format_paths_text(paths: &PhotonPaths) -> String {
          recipes_dir:   {}\n\
          engines_wine:  {}\n\
          engines_dxmt:  {}\n\
+         engines_d3d:   {}\n\
          runtimes_dir:  {}\n\
          base_prefixes: {}\n\
          prefixes_dir:  {}\n\
@@ -936,6 +1000,7 @@ fn format_paths_text(paths: &PhotonPaths) -> String {
         paths.recipes_dir().display(),
         paths.engines_wine_dir().display(),
         paths.engines_dxmt_dir().display(),
+        paths.engines_d3dmetal_dir().display(),
         paths.runtimes_dir().display(),
         paths.base_prefixes_dir().display(),
         paths.prefixes_dir().display(),
@@ -982,6 +1047,10 @@ pub(crate) fn format_paths_json(paths: &PhotonPaths) -> String {
         field(
             "engines_dxmt_dir",
             paths.engines_dxmt_dir().display().to_string(),
+        ),
+        field(
+            "engines_d3dmetal_dir",
+            paths.engines_d3dmetal_dir().display().to_string(),
         ),
         field("runtimes_dir", paths.runtimes_dir().display().to_string()),
         field(
@@ -1163,5 +1232,18 @@ mod tests {
             .is_ok()
         );
         assert!(Cli::try_parse_from(["photon", "recipe", "validate-all", "./recipes"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "photon",
+                "engine",
+                "import",
+                "d3dmetal",
+                "--id",
+                "gptk2",
+                "--path",
+                "/path/to/gptk",
+            ])
+            .is_ok()
+        );
     }
 }
