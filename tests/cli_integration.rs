@@ -1369,6 +1369,137 @@ hud = false
 }
 
 #[test]
+fn cli_init_from_prefix_snapshot_clones_recreates_and_preserves_target_snapshots() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("photon-home");
+
+    let mock_wine = tmp.path().join("mock-wine-src");
+    fs::create_dir_all(mock_wine.join("bin")).unwrap();
+    fs::write(mock_wine.join("bin/wine"), b"wine").unwrap();
+    fs::write(mock_wine.join("bin/wineserver"), b"srv").unwrap();
+    let reg = photon_cmd(&home)
+        .args(["engine", "register", "wine", "--id", "mock-wine", "--path"])
+        .arg(&mock_wine)
+        .output()
+        .unwrap();
+    assert!(
+        reg.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&reg.stderr)
+    );
+
+    let src_dir = home.join("data/prefixes/steam");
+    let src_pfx = src_dir.join("pfx");
+    let steam_file = src_pfx.join("drive_c/Program Files (x86)/Steam/steam.exe");
+    fs::create_dir_all(steam_file.parent().unwrap()).unwrap();
+    fs::write(&steam_file, b"steam-from-snapshot").unwrap();
+    fs::write(
+        src_dir.join("prefix.toml"),
+        "game_id = \"steam\"\nwine_id = \"mock-wine\"\nbackend = \"builtin\"\narch = \"win64\"\nheadless_safe = true\n",
+    )
+    .unwrap();
+
+    let snap_out = photon_cmd(&home)
+        .args(["prefix", "snapshot", "create", "steam", "--name", "installed"])
+        .output()
+        .unwrap();
+    assert!(
+        snap_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&snap_out.stderr)
+    );
+    fs::write(&steam_file, b"live-source-changed").unwrap();
+
+    let recipe_path = tmp.path().join("target.toml");
+    fs::write(
+        &recipe_path,
+        r#"
+schema_version = 1
+[game]
+id = "target"
+exe = "game.exe"
+[engine]
+wine = "mock-wine"
+[graphics]
+backend = "builtin"
+[prefix]
+arch = "win64"
+mode = "exclusive"
+headless_safe = true
+"#,
+    )
+    .unwrap();
+
+    let target_dir = home.join("data/prefixes/target");
+    let target_file = target_dir.join("pfx/drive_c/Program Files (x86)/Steam/steam.exe");
+
+    let init_out = photon_cmd(&home)
+        .args(["init"])
+        .arg(&recipe_path)
+        .args(["--from-prefix", "steam:installed", "--skip-deps"])
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert_eq!(fs::read(&target_file).unwrap(), b"steam-from-snapshot");
+    assert_eq!(fs::read(&steam_file).unwrap(), b"live-source-changed");
+    let snap_file = home.join(
+        "data/prefixes/steam/snapshots/installed/pfx/drive_c/Program Files (x86)/Steam/steam.exe",
+    );
+    assert_eq!(fs::read(&snap_file).unwrap(), b"steam-from-snapshot");
+
+    fs::write(target_dir.join("pfx/target-marker.txt"), b"target-only").unwrap();
+    let target_snap = photon_cmd(&home)
+        .args(["prefix", "snapshot", "create", "target", "--name", "keep-me"])
+        .output()
+        .unwrap();
+    assert!(
+        target_snap.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&target_snap.stderr)
+    );
+    let target_snap_manifest = target_dir.join("snapshots/keep-me/snapshot.toml");
+    assert!(target_snap_manifest.is_file());
+
+    let fail_out = photon_cmd(&home)
+        .args(["init"])
+        .arg(&recipe_path)
+        .args(["--from-prefix", "steam:installed", "--skip-deps"])
+        .output()
+        .unwrap();
+    assert!(!fail_out.status.success());
+    let fail_err = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(fail_err.contains("already exists"), "stderr: {fail_err}");
+    assert!(fail_err.contains("--recreate"), "stderr: {fail_err}");
+    assert!(target_dir.join("pfx/target-marker.txt").is_file());
+
+    let recreate = photon_cmd(&home)
+        .args(["init"])
+        .arg(&recipe_path)
+        .args(["--from-prefix", "steam:installed", "--skip-deps", "--recreate"])
+        .output()
+        .unwrap();
+    assert!(
+        recreate.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&recreate.stderr)
+    );
+    assert_eq!(fs::read(&target_file).unwrap(), b"steam-from-snapshot");
+    assert!(!target_dir.join("pfx/target-marker.txt").exists());
+    assert!(
+        target_snap_manifest.is_file(),
+        "target snapshots must survive --recreate"
+    );
+    let target_snap_file = target_dir.join("snapshots/keep-me/pfx/target-marker.txt");
+    assert_eq!(fs::read(&target_snap_file).unwrap(), b"target-only");
+    assert_eq!(fs::read(&steam_file).unwrap(), b"live-source-changed");
+    assert_eq!(fs::read(&snap_file).unwrap(), b"steam-from-snapshot");
+}
+
+#[test]
 fn cli_lists_and_shows_help_for_tui_command() {
     let tmp = TempDir::new().unwrap();
     let root_help = photon_cmd(tmp.path()).arg("--help").output().unwrap();

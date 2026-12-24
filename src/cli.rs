@@ -24,8 +24,8 @@ use crate::prefix::snapshot::{
     create_snapshot, list_snapshots, remove_snapshot, restore_snapshot,
 };
 use crate::prefix::{
-    InitOptions, PREFIX_MANIFEST, PrefixMetadata, init_recipe_prefix_with_options, remove_prefix,
-    reset_prefix,
+    InitOptions, PREFIX_MANIFEST, PrefixCloneSource, PrefixMetadata,
+    init_recipe_prefix_with_options, remove_prefix, reset_prefix,
 };
 use crate::recipe::{GraphicsBackendKind, Recipe, validate_game_id, validate_id};
 use crate::runner::{RunOptions, run_recipe};
@@ -75,6 +75,9 @@ pub enum Commands {
         /// Rebuild existing prefix from the current recipe (preserves snapshots/)
         #[arg(long)]
         recreate: bool,
+        /// Clone an existing prefix or snapshot (GAME or GAME:SNAPSHOT) instead of the base prefix
+        #[arg(long, value_name = "GAME[:SNAPSHOT]")]
+        from_prefix: Option<String>,
     },
 
     /// Launch a game from a recipe
@@ -739,15 +742,21 @@ pub fn run() -> Result<()> {
             recipe,
             skip_deps,
             recreate,
+            from_prefix,
         } => {
             let paths = PhotonPaths::resolve()?;
             let parsed = load_recipe_arg_with_paths(&paths, &recipe)?;
+            let from_prefix = from_prefix
+                .as_deref()
+                .map(PrefixCloneSource::parse)
+                .transpose()?;
             let summary = init_recipe_prefix_with_options(
                 &paths,
                 &parsed,
                 InitOptions {
                     skip_deps,
                     recreate,
+                    from_prefix,
                 },
             )?;
             println!(
@@ -1323,6 +1332,19 @@ mod tests {
         assert!(Cli::try_parse_from(["photon", "cache", "clean"]).is_err());
         assert!(Cli::try_parse_from(["photon", "cache", "clean", "--all"]).is_ok());
         assert!(Cli::try_parse_from(["photon", "init", "game.toml", "--skip-deps", "--recreate"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "photon",
+                "init",
+                "mygame",
+                "--from-prefix",
+                "steam:installed",
+                "--recreate",
+                "--skip-deps",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["photon", "init", "mygame", "--from-prefix", "steam"]).is_ok());
         assert!(Cli::try_parse_from(["photon", "engine", "register", "d3dmetal", "--id", "g", "--path", "/p"]).is_err());
         assert!(Cli::try_parse_from(["photon", "engine", "install", "d3dmetal", "g"]).is_err());
         assert!(Cli::try_parse_from(["photon", "engine", "available", "d3dmetal"]).is_err());

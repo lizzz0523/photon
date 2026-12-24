@@ -23,7 +23,8 @@ use crate::engine::{
 use crate::error::{PhotonError, Result};
 use crate::paths::PhotonPaths;
 use crate::prefix::registry::ensure_crash_dialog_disabled;
-use crate::recipe::{PrefixArch, Recipe, validate_game_id};
+use crate::prefix::snapshot::{SNAPSHOT_MANIFEST, SnapshotMetadata};
+use crate::recipe::{PrefixArch, Recipe, validate_game_id, validate_id};
 
 pub const PREFIX_MANIFEST: &str = "prefix.toml";
 const BASE_READY_MARKER: &str = ".photon-base-ready";
@@ -499,10 +500,59 @@ fn check_prefix_metadata_match(existing: &PrefixMetadata, recipe: &Recipe) -> Re
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixCloneSource {
+    pub game_id: String,
+    pub snapshot_id: Option<String>,
+}
+
+impl PrefixCloneSource {
+    pub fn parse(raw: &str) -> Result<Self> {
+        if raw.is_empty() {
+            return Err(PhotonError::InvalidInput(
+                "prefix clone source must not be empty".to_string(),
+            ));
+        }
+        let mut parts = raw.split(':');
+        let game = parts.next().unwrap_or_default();
+        let snapshot = parts.next();
+        if parts.next().is_some() {
+            return Err(PhotonError::InvalidInput(format!(
+                "invalid prefix clone source '{raw}': expected GAME or GAME:SNAPSHOT"
+            )));
+        }
+        if game.is_empty() {
+            return Err(PhotonError::InvalidInput(format!(
+                "invalid prefix clone source '{raw}': game id must not be empty"
+            )));
+        }
+        validate_game_id(game)?;
+        let snapshot_id = match snapshot {
+            None => None,
+            Some("") => {
+                return Err(PhotonError::InvalidInput(format!(
+                    "invalid prefix clone source '{raw}': snapshot id must not be empty"
+                )));
+            }
+            Some(snap) => {
+                if !validate_id(snap) {
+                    return Err(PhotonError::InvalidSnapshotId(snap.to_string()));
+                }
+                Some(snap.to_string())
+            }
+        };
+        Ok(Self {
+            game_id: game.to_string(),
+            snapshot_id,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct InitOptions {
     pub skip_deps: bool,
     pub recreate: bool,
+    pub from_prefix: Option<PrefixCloneSource>,
 }
 
 pub fn init_recipe_prefix(paths: &PhotonPaths, recipe: &Recipe) -> Result<InitSummary> {
@@ -512,6 +562,7 @@ pub fn init_recipe_prefix(paths: &PhotonPaths, recipe: &Recipe) -> Result<InitSu
         InitOptions {
             skip_deps: true,
             recreate: false,
+            from_prefix: None,
         },
     )
 }
@@ -527,8 +578,318 @@ pub fn init_recipe_prefix_with_deps(
         InitOptions {
             skip_deps,
             recreate: false,
+            from_prefix: None,
         },
     )
+}
+
+fn ensure_not_symlink(path: &Path, label: &str) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(PhotonError::UnsafePath(format!(
+            "refusing to use symlinked {label}: {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(PhotonError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn resolve_prefix_clone_source(
+    paths: &PhotonPaths,
+    src: &PrefixCloneSource,
+) -> Result<(PathBuf, PrefixMetadata)> {
+    validate_game_id(&src.game_id)?;
+    if let Some(snap_id) = src.snapshot_id.as_deref()
+        && !validate_id(snap_id)
+    {
+        return Err(PhotonError::InvalidSnapshotId(snap_id.to_string()));
+    }
+    match &src.snapshot_id {
+        None => {
+            let src_game_dir = paths.game_prefix_dir(&src.game_id);
+            ensure_not_symlink(&src_game_dir, "source prefix directory")?;
+            let src_pfx = src_game_dir.join("pfx");
+            ensure_not_symlink(&src_pfx, "source prefix pfx directory")?;
+            if !src_pfx.is_dir() {
+                return Err(PhotonError::PrefixNotFound(src.game_id.clone()));
+            }
+            let manifest_path = src_game_dir.join(PREFIX_MANIFEST);
+            ensure_not_symlink(&manifest_path, "source prefix manifest")?;
+            if !manifest_path.is_file() {
+                return Err(PhotonError::CorruptManifest(format!(
+                    "source prefix '{}' is missing {}",
+                    src.game_id, PREFIX_MANIFEST
+                )));
+            }
+            let meta: PrefixMetadata = read_toml_file(&manifest_path)?;
+            Ok((src_pfx, meta))
+        }
+        Some(snap_id) => {
+            let src_game_dir = paths.game_prefix_dir(&src.game_id);
+            ensure_not_symlink(&src_game_dir, "source prefix directory")?;
+            let snapshots_dir = paths.game_snapshots_dir(&src.game_id);
+            ensure_not_symlink(&snapshots_dir, "source snapshots directory")?;
+            let snap_dir = paths.game_snapshot_dir(&src.game_id, snap_id);
+            ensure_not_symlink(&snap_dir, "source snapshot directory")?;
+            let snap_pfx = snap_dir.join("pfx");
+            ensure_not_symlink(&snap_pfx, "source snapshot pfx directory")?;
+            if !snap_dir.is_dir() || !snap_pfx.is_dir() {
+                return Err(PhotonError::SnapshotNotFound {
+                    game_id: src.game_id.clone(),
+                    snapshot_id: snap_id.clone(),
+                });
+            }
+            let manifest_path = snap_dir.join(SNAPSHOT_MANIFEST);
+            ensure_not_symlink(&manifest_path, "source snapshot manifest")?;
+            if !manifest_path.is_file() {
+                return Err(PhotonError::CorruptManifest(format!(
+                    "source snapshot '{}/{}' is missing {}",
+                    src.game_id, snap_id, SNAPSHOT_MANIFEST
+                )));
+            }
+            let meta: SnapshotMetadata = read_toml_file(&manifest_path)?;
+            if meta.game_id != src.game_id || meta.id != *snap_id || meta.prefix.game_id != src.game_id {
+                return Err(PhotonError::CorruptManifest(format!(
+                    "snapshot '{}/{}' metadata mismatch (game_id='{}', id='{}', prefix.game_id='{}')",
+                    src.game_id, snap_id, meta.game_id, meta.id, meta.prefix.game_id
+                )));
+            }
+            Ok((snap_pfx, meta.prefix))
+        }
+    }
+}
+
+fn check_prefix_clone_compatibility(src_meta: &PrefixMetadata, recipe: &Recipe) -> Result<()> {
+    let mut diffs = Vec::new();
+    if src_meta.wine_id != recipe.engine.wine {
+        diffs.push(format!(
+            "wine ({} != {})",
+            src_meta.wine_id, recipe.engine.wine
+        ));
+    }
+    if src_meta.arch != recipe.prefix.arch {
+        diffs.push(format!(
+            "arch ({} != {})",
+            src_meta.arch.as_str(),
+            recipe.prefix.arch.as_str()
+        ));
+    }
+    if src_meta.headless_safe != recipe.prefix.headless_safe {
+        diffs.push(format!(
+            "headless_safe ({} != {})",
+            src_meta.headless_safe, recipe.prefix.headless_safe
+        ));
+    }
+    if diffs.is_empty() {
+        Ok(())
+    } else {
+        Err(PhotonError::PrefixMismatch(format!(
+            "source prefix differs from recipe '{}' on [{}]",
+            recipe.game.id,
+            diffs.join(", ")
+        )))
+    }
+}
+
+fn checked_component_path(root: &Path, rel: &[&str]) -> Result<Option<PathBuf>> {
+    let mut cur = root.to_path_buf();
+    match fs::symlink_metadata(&cur) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(PhotonError::UnsafePath(format!(
+                "refusing to operate on symlinked path component: {}",
+                cur.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(PhotonError::Io {
+                path: cur,
+                source,
+            });
+        }
+    }
+    for component in rel {
+        cur.push(component);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(PhotonError::UnsafePath(format!(
+                    "refusing to operate on symlinked path component: {}",
+                    cur.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(PhotonError::Io {
+                    path: cur,
+                    source,
+                });
+            }
+        }
+    }
+    Ok(Some(cur))
+}
+
+fn remove_prefix_file_or_link(path: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(PhotonError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if meta.file_type().is_symlink() {
+        fs::remove_file(path).map_err(|source| PhotonError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    } else if meta.is_file() {
+        make_writable_no_follow(path)?;
+        fs::remove_file(path).map_err(|source| PhotonError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    } else if meta.is_dir() {
+        remove_dir_force(path)
+    } else {
+        Ok(())
+    }
+}
+
+const BACKEND_MANAGED_DLLS: [&str; 10] = [
+    "d3d12.dll",
+    "d3d11.dll",
+    "d3d10.dll",
+    "d3d10core.dll",
+    "dxgi.dll",
+    "nvapi64.dll",
+    "atidxx64.dll",
+    "winemetal.dll",
+    "nvngx.dll",
+    "nvngx-on-metalfx.dll",
+];
+
+fn restore_dir_backend_backups(dir: &Path, src_backend: &str) -> Result<()> {
+    let entries = fs::read_dir(dir).map_err(|source| PhotonError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    let mut backups = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| PhotonError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.len() <= 4 || !name_str.to_ascii_lowercase().ends_with(".dll.bak") {
+            continue;
+        }
+        let meta = fs::symlink_metadata(entry.path()).map_err(|source| PhotonError::Io {
+            path: entry.path(),
+            source,
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(PhotonError::UnsafePath(format!(
+                "refusing to process symlinked backup file: {}",
+                entry.path().display()
+            )));
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let target_name = &name_str[..name_str.len() - ".bak".len()];
+        backups.push((entry.path(), target_name.to_string()));
+    }
+
+    let mut restored_lower = std::collections::BTreeSet::new();
+    for (bak_path, target_name) in backups {
+        let target_path = dir.join(&target_name);
+        remove_prefix_file_or_link(&target_path)?;
+        fs::rename(&bak_path, &target_path).map_err(|source| PhotonError::Io {
+            path: target_path,
+            source,
+        })?;
+        restored_lower.insert(target_name.to_ascii_lowercase());
+    }
+
+    let entries = fs::read_dir(dir).map_err(|source| PhotonError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    let mut current_entries = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| PhotonError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let lower = name_str.to_ascii_lowercase();
+        current_entries.push((entry.path(), lower));
+    }
+
+    for (path, lower) in current_entries {
+        if !BACKEND_MANAGED_DLLS.contains(&lower.as_str()) {
+            continue;
+        }
+        if restored_lower.contains(&lower) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|source| PhotonError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if meta.file_type().is_symlink() {
+            fs::remove_file(&path).map_err(|source| PhotonError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        } else if meta.is_file()
+            && src_backend == "dxmt"
+            && matches!(lower.as_str(), "winemetal.dll" | "nvngx.dll")
+        {
+            make_writable_no_follow(&path)?;
+            fs::remove_file(&path).map_err(|source| PhotonError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Restore stock Wine backend DLLs from `.bak` backups and remove backend-only DLLs that have no
+/// stock Wine backup. Rejects any symlinked staging path component.
+pub fn restore_prefix_backend_backups(staging_pfx: &Path, src_backend: &str) -> Result<()> {
+    for dir_name in ["system32", "syswow64"] {
+        let Some(dir) =
+            checked_component_path(staging_pfx, &["drive_c", "windows", dir_name])?
+        else {
+            continue;
+        };
+        let meta = fs::symlink_metadata(&dir).map_err(|source| PhotonError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        if !meta.is_dir() {
+            continue;
+        }
+        restore_dir_backend_backups(&dir, src_backend)?;
+    }
+    Ok(())
 }
 
 pub fn init_recipe_prefix_with_options(
@@ -544,11 +905,58 @@ pub fn init_recipe_prefix_with_options(
     backend.check_wine_compatibility(&wine)?;
 
     let overlay = ensure_runtime_overlay(paths, &wine, backend.as_ref())?;
-    let base_prefix = ensure_base_prefix(paths, &overlay, &wine.id, recipe.prefix.headless_safe)?;
 
     let game_dir = paths.game_prefix_dir(&recipe.game.id);
     let pfx_dir = game_dir.join("pfx");
     let manifest_path = game_dir.join(PREFIX_MANIFEST);
+    ensure_not_symlink(&game_dir, "target prefix directory")?;
+    ensure_not_symlink(&pfx_dir, "target prefix pfx directory")?;
+    ensure_not_symlink(&manifest_path, "target prefix manifest")?;
+
+    if pfx_dir.is_dir() && !opts.recreate && opts.from_prefix.is_some() {
+        return Err(PhotonError::InvalidInput(format!(
+            "prefix '{}' already exists; pass --recreate alongside --from-prefix to replace it (preserves snapshots/)",
+            recipe.game.id
+        )));
+    }
+
+    let clone_resolved = if pfx_dir.is_dir() && !opts.recreate {
+        None
+    } else if let Some(src) = opts.from_prefix.as_ref() {
+        if src.snapshot_id.is_none() && src.game_id == recipe.game.id {
+            return Err(PhotonError::InvalidInput(format!(
+                "cannot clone prefix '{}' onto itself without a snapshot; use '{}:<snapshot>' or a different game id",
+                src.game_id, src.game_id
+            )));
+        }
+        let (src_pfx, src_meta) = resolve_prefix_clone_source(paths, src)?;
+        check_prefix_clone_compatibility(&src_meta, recipe)?;
+        Some((src_pfx, src_meta))
+    } else {
+        None
+    };
+
+    let base_prefix = if opts.from_prefix.is_none() {
+        Some(ensure_base_prefix(
+            paths,
+            &overlay,
+            &wine.id,
+            recipe.prefix.headless_safe,
+        )?)
+    } else {
+        None
+    };
+
+    let effective_base_prefix = match (&clone_resolved, &base_prefix) {
+        (Some((src_pfx, _)), _) => src_pfx.clone(),
+        (None, Some(base)) => base.clone(),
+        (None, None) => {
+            return Err(PhotonError::InvalidInput(
+                "missing prefix clone source".to_string(),
+            ));
+        }
+    };
+
     fs::create_dir_all(&game_dir).map_err(|source| PhotonError::Io {
         path: game_dir.clone(),
         source,
@@ -568,8 +976,9 @@ pub fn init_recipe_prefix_with_options(
     } else {
         let staging_pfx = unique_staging_path(&game_dir, "pfx-init");
         let staging_manifest = unique_staging_path(&game_dir, "prefix-toml-init");
-        cow_clone_dir(&base_prefix, &staging_pfx)?;
+        cow_clone_dir(&effective_base_prefix, &staging_pfx)?;
 
+        let source_meta = clone_resolved.as_ref().map(|(_, meta)| meta);
         let new_meta = PrefixMetadata {
             game_id: recipe.game.id.clone(),
             wine_id: wine.id.clone(),
@@ -577,13 +986,24 @@ pub fn init_recipe_prefix_with_options(
             backend_version: recipe.graphics.version.clone(),
             arch: recipe.prefix.arch,
             headless_safe: recipe.prefix.headless_safe,
-            managed_app_defaults: BTreeMap::new(),
-            managed_global_dll_overrides: Vec::new(),
-            installed_deps: Vec::new(),
+            managed_app_defaults: source_meta
+                .map(|meta| meta.managed_app_defaults.clone())
+                .unwrap_or_default(),
+            managed_global_dll_overrides: source_meta
+                .map(|meta| meta.managed_global_dll_overrides.clone())
+                .unwrap_or_default(),
+            installed_deps: source_meta
+                .map(|meta| meta.installed_deps.clone())
+                .unwrap_or_default(),
         };
 
         let init_res = (|| -> Result<()> {
             make_writable_no_follow(&staging_pfx)?;
+            if let Some((_, src_meta)) = clone_resolved.as_ref() {
+                ensure_not_symlink(&staging_pfx.join("user.reg"), "cloned prefix user.reg")?;
+                ensure_not_symlink(&staging_pfx.join("system.reg"), "cloned prefix system.reg")?;
+                restore_prefix_backend_backups(&staging_pfx, src_meta.backend.as_str())?;
+            }
             backend.install_to_prefix(&staging_pfx, recipe.prefix.arch)?;
             write_toml_file(&staging_manifest, &new_meta)?;
             Ok(())
@@ -650,6 +1070,8 @@ pub fn init_recipe_prefix_with_options(
         || !meta.managed_app_defaults.is_empty()
         || !meta.managed_global_dll_overrides.is_empty()
     {
+        ensure_not_symlink(&pfx_dir.join("user.reg"), "prefix user.reg")?;
+        ensure_not_symlink(&pfx_dir.join("system.reg"), "prefix system.reg")?;
         let sync_res = appdefaults::sync_app_defaults(
             &overlay,
             &pfx_dir,
@@ -683,7 +1105,7 @@ pub fn init_recipe_prefix_with_options(
         wine_id: wine.id,
         backend: backend.cache_key(),
         overlay_dir: overlay.overlay_dir,
-        base_prefix_dir: base_prefix,
+        base_prefix_dir: effective_base_prefix,
         prefix_dir: pfx_dir,
     })
 }
@@ -1058,6 +1480,7 @@ mod tests {
             InitOptions {
                 skip_deps: true,
                 recreate: true,
+                from_prefix: None,
             },
         )
         .expect("recreate should succeed");
@@ -1077,6 +1500,7 @@ mod tests {
             InitOptions {
                 skip_deps: true,
                 recreate: true,
+                from_prefix: None,
             },
         )
         .expect_err("missing dxmt must fail recreate");
@@ -1162,5 +1586,1462 @@ mod tests {
             calls.contains(r"reg add HKCU\Software\Wine\Fonts\Replacements /v "),
             "expected ensure_base_prefix to invoke CJK font replacements, calls:\n{calls}"
         );
+    }
+
+    fn seed_prefix_meta(
+        game_id: &str,
+        wine_id: &str,
+        backend: &str,
+        arch: PrefixArch,
+        headless_safe: bool,
+    ) -> PrefixMetadata {
+        PrefixMetadata {
+            game_id: game_id.to_string(),
+            wine_id: wine_id.to_string(),
+            backend: backend.to_string(),
+            backend_version: None,
+            arch,
+            headless_safe,
+            managed_app_defaults: BTreeMap::new(),
+            managed_global_dll_overrides: Vec::new(),
+            installed_deps: Vec::new(),
+        }
+    }
+
+    fn seed_prefix_with_meta(
+        paths: &PhotonPaths,
+        game_id: &str,
+        meta: &PrefixMetadata,
+    ) -> PathBuf {
+        let game_dir = paths.game_prefix_dir(game_id);
+        let pfx = game_dir.join("pfx");
+        fs::create_dir_all(&pfx).expect("mkdir pfx");
+        write_toml_file(&game_dir.join(PREFIX_MANIFEST), meta).expect("write prefix manifest");
+        pfx
+    }
+
+    fn seed_dxmt_engine(paths: &PhotonPaths, id: &str, dlls: &[(&str, &[u8])]) {
+        let dir = paths.engines_dxmt_dir().join(id);
+        fs::create_dir_all(dir.join("x86_64-unix")).expect("mkdir dxmt unix");
+        fs::create_dir_all(dir.join("x86_64-windows")).expect("mkdir dxmt windows");
+        fs::write(dir.join("x86_64-unix/winemetal.so"), b"dxmt-so").expect("write dxmt so");
+        for (name, bytes) in dlls {
+            fs::write(dir.join("x86_64-windows").join(name), bytes).expect("write dxmt dll");
+        }
+        let meta = crate::engine::DxmtEngine {
+            id: id.to_string(),
+            kind: EngineKind::Dxmt,
+            version: id.to_string(),
+            root: ".".to_string(),
+            supports_64bit: true,
+            supports_32bit: false,
+            sha256: None,
+        };
+        write_toml_file(&dir.join(ENGINE_MANIFEST), &meta).expect("write dxmt manifest");
+    }
+
+    fn seed_d3dmetal_engine(
+        paths: &PhotonPaths,
+        id: &str,
+        root: &Path,
+        dlls: &[&str],
+    ) -> crate::engine::D3dMetalEngine {
+        let ext = root.join("redist/lib/external");
+        let win64 = root.join("redist/lib/wine/x86_64-windows");
+        fs::create_dir_all(ext.join("D3DMetal.framework")).expect("mkdir framework");
+        fs::write(ext.join("libd3dshared.dylib"), b"d3dshared").expect("write dylib");
+        fs::create_dir_all(&win64).expect("mkdir d3dmetal wine64");
+        for dll in dlls {
+            fs::write(win64.join(dll), format!("d3dmetal-{dll}")).expect("write d3dmetal dll");
+        }
+        let engine = crate::engine::D3dMetalEngine {
+            id: id.to_string(),
+            kind: EngineKind::D3dmetal,
+            version: id.to_string(),
+            source_path: root.to_path_buf(),
+            external_dir: ext,
+            wine_x64_dir: win64,
+            dll_files: dlls.iter().map(|dll| (*dll).to_string()).collect(),
+        };
+        let dir = paths.engines_d3dmetal_dir().join(id);
+        fs::create_dir_all(&dir).expect("mkdir d3dmetal engine dir");
+        write_toml_file(&dir.join(ENGINE_MANIFEST), &engine).expect("write d3dmetal manifest");
+        engine
+    }
+
+    fn seed_metal_view_wine_dirs(paths: &PhotonPaths, wine_id: &str) {
+        let wine_dir = paths.engines_wine_dir().join(wine_id);
+        fs::create_dir_all(wine_dir.join("lib/wine/x86_64-unix")).expect("mkdir wine unix");
+        fs::create_dir_all(wine_dir.join("lib/wine/x86_64-windows")).expect("mkdir wine win64");
+    }
+
+    #[test]
+    fn prefix_clone_source_parse_valid_and_invalid() {
+        let plain = PrefixCloneSource::parse("steam").expect("parse plain");
+        assert_eq!(
+            plain,
+            PrefixCloneSource {
+                game_id: "steam".to_string(),
+                snapshot_id: None,
+            }
+        );
+
+        let snap = PrefixCloneSource::parse("steam:installed").expect("parse snapshot");
+        assert_eq!(
+            snap,
+            PrefixCloneSource {
+                game_id: "steam".to_string(),
+                snapshot_id: Some("installed".to_string()),
+            }
+        );
+
+        for bad in ["", ":snap", "steam:", "a:b:c"] {
+            assert!(
+                matches!(PrefixCloneSource::parse(bad), Err(PhotonError::InvalidInput(_))),
+                "expected InvalidInput for {bad:?}"
+            );
+        }
+        assert!(matches!(
+            PrefixCloneSource::parse("../evil"),
+            Err(PhotonError::InvalidGameId(_))
+        ));
+        assert!(matches!(
+            PrefixCloneSource::parse("steam:../bad"),
+            Err(PhotonError::InvalidSnapshotId(_))
+        ));
+    }
+
+    #[test]
+    fn init_from_prefix_clones_user_files_without_touching_source() {
+        let home = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+        seed_wine_and_base(&paths, "mock-wine", false);
+
+        let src_meta = seed_prefix_meta("steam", "mock-wine", "builtin", PrefixArch::Win64, true);
+        let src_pfx = seed_prefix_with_meta(&paths, "steam", &src_meta);
+        let steam_dir = src_pfx.join("drive_c/Program Files (x86)/Steam");
+        fs::create_dir_all(&steam_dir).unwrap();
+        let steam_exe = steam_dir.join("steam.exe");
+        fs::write(&steam_exe, b"steam-binary-from-prefix").unwrap();
+        let source_manifest_before =
+            fs::read_to_string(paths.game_prefix_dir("steam").join(PREFIX_MANIFEST)).unwrap();
+
+        let recipe = seed_recipe(
+            "steam-alt",
+            "mock-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Win64,
+        );
+        let summary = init_recipe_prefix_with_options(
+            &paths,
+            &recipe,
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "steam".to_string(),
+                    snapshot_id: None,
+                }),
+            },
+        )
+        .expect("clone from prefix");
+
+        assert_eq!(summary.base_prefix_dir, src_pfx);
+        let dst_exe = summary.prefix_dir.join("drive_c/Program Files (x86)/Steam/steam.exe");
+        assert_eq!(fs::read(&dst_exe).unwrap(), b"steam-binary-from-prefix");
+
+        // Target writes must not leak back into the source prefix.
+        fs::write(&dst_exe, b"mutated-target-only").unwrap();
+        assert_eq!(fs::read(&steam_exe).unwrap(), b"steam-binary-from-prefix");
+        assert_eq!(
+            fs::read_to_string(paths.game_prefix_dir("steam").join(PREFIX_MANIFEST)).unwrap(),
+            source_manifest_before
+        );
+        let dst_meta: PrefixMetadata =
+            read_toml_file(&paths.game_prefix_dir("steam-alt").join(PREFIX_MANIFEST)).unwrap();
+        assert_eq!(dst_meta.game_id, "steam-alt");
+    }
+
+    #[test]
+    fn init_from_snapshot_uses_snapshot_contents_and_leaves_source_untouched() {
+        let home = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+        seed_wine_and_base(&paths, "mock-wine", false);
+
+        let src_meta = seed_prefix_meta("steam", "mock-wine", "builtin", PrefixArch::Win64, true);
+        let src_pfx = seed_prefix_with_meta(&paths, "steam", &src_meta);
+        let steam_dir = src_pfx.join("drive_c/Program Files (x86)/Steam");
+        fs::create_dir_all(&steam_dir).unwrap();
+        let src_exe = steam_dir.join("steam.exe");
+        fs::write(&src_exe, b"snapshot-steam").unwrap();
+
+        let snap = crate::prefix::snapshot::create_snapshot(
+            &paths,
+            "steam",
+            Some("installed"),
+            Some("with steam"),
+        )
+        .expect("create snapshot");
+        assert_eq!(snap.id, "installed");
+        fs::write(&src_exe, b"live-source-after-snapshot").unwrap();
+
+        let recipe = seed_recipe(
+            "steam-snap-alt",
+            "mock-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Win64,
+        );
+        let summary = init_recipe_prefix_with_options(
+            &paths,
+            &recipe,
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "steam".to_string(),
+                    snapshot_id: Some("installed".to_string()),
+                }),
+            },
+        )
+        .expect("clone from snapshot");
+
+        let snap_pfx = paths.game_snapshot_dir("steam", "installed").join("pfx");
+        assert_eq!(summary.base_prefix_dir, snap_pfx);
+        assert_eq!(
+            fs::read(summary.prefix_dir.join("drive_c/Program Files (x86)/Steam/steam.exe")).unwrap(),
+            b"snapshot-steam"
+        );
+        assert_eq!(fs::read(&src_exe).unwrap(), b"live-source-after-snapshot");
+        assert_eq!(
+            fs::read(snap_pfx.join("drive_c/Program Files (x86)/Steam/steam.exe")).unwrap(),
+            b"snapshot-steam"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_from_prefix_dxmt_to_builtin_restores_stock_dlls_and_removes_winemetal() {
+        let home = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+        seed_wine_and_base(&paths, "mock-wine", true);
+        seed_metal_view_wine_dirs(&paths, "mock-wine");
+
+        let base = paths.base_prefixes_dir().join("mock-wine");
+        fs::create_dir_all(base.join("drive_c/windows/system32")).unwrap();
+        fs::create_dir_all(base.join("drive_c/windows/syswow64")).unwrap();
+        fs::write(
+            base.join("drive_c/windows/system32/d3d11.dll"),
+            b"stock-d3d11",
+        )
+        .unwrap();
+        fs::write(base.join("drive_c/windows/system32/dxgi.dll"), b"stock-dxgi").unwrap();
+        fs::write(
+            base.join("drive_c/windows/syswow64/d3d11.dll"),
+            b"stock-d3d11-32",
+        )
+        .unwrap();
+
+        seed_dxmt_engine(
+            &paths,
+            "v0.81",
+            &[
+                ("d3d11.dll", b"dxmt-d3d11"),
+                ("dxgi.dll", b"dxmt-dxgi"),
+                ("winemetal.dll", b"dxmt-winemetal"),
+            ],
+        );
+        let src_recipe = seed_recipe(
+            "dxmt-src",
+            "mock-wine",
+            GraphicsBackendKind::Dxmt,
+            Some("v0.81"),
+            PrefixArch::Win64,
+        );
+        let src_summary = init_recipe_prefix(&paths, &src_recipe).expect("init dxmt source");
+        let src_sys32 = src_summary.prefix_dir.join("drive_c/windows/system32");
+        assert_eq!(fs::read(src_sys32.join("d3d11.dll")).unwrap(), b"dxmt-d3d11");
+        assert_eq!(
+            fs::read(src_sys32.join("d3d11.dll.bak")).unwrap(),
+            b"stock-d3d11"
+        );
+        assert!(src_sys32.join("winemetal.dll").is_file());
+
+        let outside = home.path().join("outside-winemetal.dll");
+        fs::write(&outside, b"outside-dll").unwrap();
+        let src_syswow = src_summary.prefix_dir.join("drive_c/windows/syswow64");
+        std::os::unix::fs::symlink(&outside, src_syswow.join("winemetal.dll")).unwrap();
+
+        let dst_recipe = seed_recipe(
+            "builtin-dst",
+            "mock-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Win64,
+        );
+        let dst_summary = init_recipe_prefix_with_options(
+            &paths,
+            &dst_recipe,
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "dxmt-src".to_string(),
+                    snapshot_id: None,
+                }),
+            },
+        )
+        .expect("clone dxmt -> builtin");
+
+        let dst_sys32 = dst_summary.prefix_dir.join("drive_c/windows/system32");
+        assert_eq!(fs::read(dst_sys32.join("d3d11.dll")).unwrap(), b"stock-d3d11");
+        assert_eq!(fs::read(dst_sys32.join("dxgi.dll")).unwrap(), b"stock-dxgi");
+        assert!(fs::symlink_metadata(dst_sys32.join("d3d11.dll.bak")).is_err());
+        assert!(fs::symlink_metadata(dst_sys32.join("dxgi.dll.bak")).is_err());
+        assert!(fs::symlink_metadata(dst_sys32.join("winemetal.dll")).is_err());
+        let dst_syswow = dst_summary.prefix_dir.join("drive_c/windows/syswow64");
+        assert!(fs::symlink_metadata(dst_syswow.join("winemetal.dll")).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"outside-dll");
+
+        // Source dxmt prefix remains intact.
+        assert_eq!(fs::read(src_sys32.join("d3d11.dll")).unwrap(), b"dxmt-d3d11");
+        assert_eq!(
+            fs::read(src_sys32.join("d3d11.dll.bak")).unwrap(),
+            b"stock-d3d11"
+        );
+        assert!(src_sys32.join("winemetal.dll").is_file());
+        assert!(
+            fs::symlink_metadata(src_syswow.join("winemetal.dll"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_from_prefix_d3dmetal_to_dxmt_removes_symlinks_restores_bak_and_installs_dxmt() {
+        let home = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+        seed_wine_and_base(&paths, "mock-wine", true);
+        seed_metal_view_wine_dirs(&paths, "mock-wine");
+
+        let base = paths.base_prefixes_dir().join("mock-wine");
+        fs::create_dir_all(base.join("drive_c/windows/system32")).unwrap();
+        fs::create_dir_all(base.join("drive_c/windows/syswow64")).unwrap();
+        fs::write(
+            base.join("drive_c/windows/system32/d3d11.dll"),
+            b"stock-d3d11",
+        )
+        .unwrap();
+        fs::write(base.join("drive_c/windows/system32/dxgi.dll"), b"stock-dxgi").unwrap();
+
+        let gptk_root = home.path().join("gptk");
+        let d3d_engine = seed_d3dmetal_engine(
+            &paths,
+            "gptk2",
+            &gptk_root,
+            &["d3d12.dll", "d3d11.dll", "dxgi.dll"],
+        );
+        let src_recipe = seed_recipe(
+            "metal-src",
+            "mock-wine",
+            GraphicsBackendKind::D3dmetal,
+            Some("gptk2"),
+            PrefixArch::Win64,
+        );
+        let src_summary = init_recipe_prefix(&paths, &src_recipe).expect("init d3dmetal source");
+        let src_sys32 = src_summary.prefix_dir.join("drive_c/windows/system32");
+        assert!(
+            fs::symlink_metadata(src_sys32.join("d3d12.dll"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(fs::symlink_metadata(src_sys32.join("d3d12.dll.bak")).is_err());
+        assert_eq!(
+            fs::read_link(src_sys32.join("d3d12.dll")).unwrap(),
+            d3d_engine.wine_x64_dir.join("d3d12.dll")
+        );
+        assert_eq!(
+            fs::read(src_sys32.join("d3d11.dll.bak")).unwrap(),
+            b"stock-d3d11"
+        );
+        assert_eq!(fs::read(src_sys32.join("dxgi.dll.bak")).unwrap(), b"stock-dxgi");
+
+        seed_dxmt_engine(
+            &paths,
+            "v0.81",
+            &[
+                ("d3d11.dll", b"dxmt-d3d11"),
+                ("dxgi.dll", b"dxmt-dxgi"),
+                ("winemetal.dll", b"dxmt-winemetal"),
+            ],
+        );
+        let dst_recipe = seed_recipe(
+            "dxmt-dst",
+            "mock-wine",
+            GraphicsBackendKind::Dxmt,
+            Some("v0.81"),
+            PrefixArch::Win64,
+        );
+        let dst_summary = init_recipe_prefix_with_options(
+            &paths,
+            &dst_recipe,
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "metal-src".to_string(),
+                    snapshot_id: None,
+                }),
+            },
+        )
+        .expect("clone d3dmetal -> dxmt");
+
+        let dst_sys32 = dst_summary.prefix_dir.join("drive_c/windows/system32");
+        assert!(fs::symlink_metadata(dst_sys32.join("d3d12.dll")).is_err());
+        assert_eq!(fs::read(dst_sys32.join("d3d11.dll")).unwrap(), b"dxmt-d3d11");
+        assert_eq!(fs::read(dst_sys32.join("dxgi.dll")).unwrap(), b"dxmt-dxgi");
+        assert_eq!(
+            fs::read(dst_sys32.join("d3d11.dll.bak")).unwrap(),
+            b"stock-d3d11"
+        );
+        assert_eq!(
+            fs::read(dst_sys32.join("dxgi.dll.bak")).unwrap(),
+            b"stock-dxgi"
+        );
+        assert_eq!(
+            fs::read(dst_sys32.join("winemetal.dll")).unwrap(),
+            b"dxmt-winemetal"
+        );
+
+        // Source D3DMetal prefix remains intact.
+        assert!(
+            fs::symlink_metadata(src_sys32.join("d3d12.dll"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(src_sys32.join("d3d11.dll")).unwrap(),
+            d3d_engine.wine_x64_dir.join("d3d11.dll")
+        );
+        assert_eq!(
+            fs::read(src_sys32.join("d3d11.dll.bak")).unwrap(),
+            b"stock-d3d11"
+        );
+        assert_eq!(
+            fs::read(d3d_engine.wine_x64_dir.join("d3d12.dll")).unwrap(),
+            b"d3dmetal-d3d12.dll"
+        );
+    }
+
+    #[test]
+    fn restore_prefix_backend_backups_handles_case_insensitive_names() {
+        let tmp = TempDir::new().unwrap();
+        let pfx = tmp.path().join("pfx");
+        let sys32 = pfx.join("drive_c/windows/system32");
+        fs::create_dir_all(&sys32).unwrap();
+        fs::write(sys32.join("D3D11.DLL"), b"dxmt-current").unwrap();
+        fs::write(sys32.join("D3D11.DLL.BAK"), b"stock-original").unwrap();
+        fs::write(sys32.join("WINEMETAL.DLL"), b"dxmt-only").unwrap();
+        fs::write(sys32.join("D3D10.DLL"), b"active-keep").unwrap();
+
+        restore_prefix_backend_backups(&pfx, "dxmt").expect("restore backups");
+
+        assert_eq!(fs::read(sys32.join("D3D11.DLL")).unwrap(), b"stock-original");
+        assert!(fs::symlink_metadata(sys32.join("D3D11.DLL.BAK")).is_err());
+        assert!(fs::symlink_metadata(sys32.join("WINEMETAL.DLL")).is_err());
+        assert_eq!(fs::read(sys32.join("D3D10.DLL")).unwrap(), b"active-keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_prefix_backend_backups_rejects_symlinked_bak_without_modifying_target() {
+        let tmp = TempDir::new().unwrap();
+        let pfx = tmp.path().join("pfx");
+        let sys32 = pfx.join("drive_c/windows/system32");
+        fs::create_dir_all(&sys32).unwrap();
+        fs::write(sys32.join("D3D10.DLL"), b"active-keep").unwrap();
+
+        let outside = tmp.path().join("outside.dll");
+        fs::write(&outside, b"do-not-touch").unwrap();
+        std::os::unix::fs::symlink(&outside, sys32.join("D3D10.DLL.BAK")).unwrap();
+
+        let err = restore_prefix_backend_backups(&pfx, "dxmt").expect_err("symlink bak must fail");
+        assert!(matches!(err, PhotonError::UnsafePath(_)), "{err}");
+        assert_eq!(fs::read(&outside).unwrap(), b"do-not-touch");
+        assert_eq!(fs::read(sys32.join("D3D10.DLL")).unwrap(), b"active-keep");
+        assert!(
+            fs::symlink_metadata(sys32.join("D3D10.DLL.BAK"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_from_prefix_seeds_managed_state_and_cleans_stale_overrides() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+
+        let wine_dir = paths.engines_wine_dir().join("mock-wine");
+        fs::create_dir_all(wine_dir.join("bin")).unwrap();
+        let calls_log = home.path().join("reg_calls.log");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\n\
+             reg_file=\"$WINEPREFIX/user.reg\"\n\
+             touch \"$reg_file\"\n\
+             sec=$(printf '%s' \"$3\" | sed 's/^HKCU\\\\//; s/\\\\/\\\\\\\\/g')\n\
+             if [ \"$2\" = \"add\" ]; then\n\
+               printf '[%s]\\n\"%s\"=\"%s\"\\n' \"$sec\" \"$5\" \"$9\" >> \"$reg_file\"\n\
+             elif [ \"$2\" = \"delete\" ]; then\n\
+               grep -v \"\\\"$5\\\"=\" \"$reg_file\" > \"$reg_file.tmp\" || true\n\
+               mv \"$reg_file.tmp\" \"$reg_file\"\n\
+             fi\n",
+            calls_log.display()
+        );
+        fs::write(wine_dir.join("bin/wine"), script).unwrap();
+        fs::write(wine_dir.join("bin/wineserver"), "#!/bin/sh\nexit 0\n").unwrap();
+        for s in [wine_dir.join("bin/wine"), wine_dir.join("bin/wineserver")] {
+            let mut perms = fs::metadata(&s).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&s, perms).unwrap();
+        }
+        let wine_meta = WineEngine {
+            id: "mock-wine".to_string(),
+            kind: EngineKind::Wine,
+            version: "1.0".to_string(),
+            root: ".".to_string(),
+            wine_bin: "bin/wine".to_string(),
+            wineserver_bin: "bin/wineserver".to_string(),
+            supports_msync: false,
+            supports_esync: false,
+            supports_dxmt_metal_view: false,
+            supports_wow64: true,
+            sha256: None,
+        };
+        write_toml_file(&wine_dir.join(ENGINE_MANIFEST), &wine_meta).unwrap();
+
+        let mut src_meta = seed_prefix_meta("steam", "mock-wine", "builtin", PrefixArch::Win64, true);
+        src_meta
+            .managed_app_defaults
+            .insert("Old.exe".to_string(), vec!["dxgi".to_string()]);
+        src_meta.managed_global_dll_overrides = vec!["dxgi".to_string()];
+        src_meta.installed_deps = vec!["vcrun2019".to_string()];
+        let src_pfx = seed_prefix_with_meta(&paths, "steam", &src_meta);
+        fs::write(
+            src_pfx.join("user.reg"),
+            "[Software\\\\Wine\\\\AppDefaults\\\\Old.exe\\\\DllOverrides]\n\"dxgi\"=\"builtin\"\n[Software\\\\Wine\\\\DllOverrides]\n\"dxgi\"=\"native,builtin\"\n",
+        )
+        .unwrap();
+
+        let mut recipe = seed_recipe(
+            "target",
+            "mock-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Win64,
+        );
+        recipe
+            .process_overrides
+            .dll_overrides
+            .insert("Launcher.exe".to_string(), "d3d11=b".to_string());
+        let summary = init_recipe_prefix_with_options(
+            &paths,
+            &recipe,
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "steam".to_string(),
+                    snapshot_id: None,
+                }),
+            },
+        )
+        .expect("clone with managed state");
+
+        let meta_after: PrefixMetadata =
+            read_toml_file(&paths.game_prefix_dir("target").join(PREFIX_MANIFEST)).unwrap();
+        assert_eq!(meta_after.installed_deps, vec!["vcrun2019".to_string()]);
+        assert_eq!(
+            meta_after.managed_app_defaults.get("Launcher.exe"),
+            Some(&vec!["d3d11".to_string()])
+        );
+        assert!(!meta_after.managed_app_defaults.contains_key("Old.exe"));
+        assert!(meta_after.managed_global_dll_overrides.is_empty());
+        assert!(
+            appdefaults::user_reg_has_appdefault(
+                &summary.prefix_dir,
+                "Launcher.exe",
+                "d3d11",
+                "builtin"
+            )
+            .unwrap()
+        );
+        assert!(
+            !appdefaults::user_reg_has_appdefault(
+                &summary.prefix_dir,
+                "Old.exe",
+                "dxgi",
+                "builtin"
+            )
+            .unwrap()
+        );
+        assert!(
+            !appdefaults::user_reg_has_global_dll_override(
+                &summary.prefix_dir,
+                "dxgi",
+                "native,builtin"
+            )
+            .unwrap()
+        );
+        let log_txt = fs::read_to_string(&calls_log).unwrap();
+        assert!(log_txt.contains(
+            "reg delete HKCU\\Software\\Wine\\AppDefaults\\Old.exe\\DllOverrides /v dxgi /f"
+        ));
+        assert!(log_txt.contains("reg delete HKCU\\Software\\Wine\\DllOverrides /v dxgi /f"));
+        assert!(log_txt.contains(
+            "reg add HKCU\\Software\\Wine\\AppDefaults\\Launcher.exe\\DllOverrides /v d3d11 /t REG_SZ /d builtin /f"
+        ));
+
+        let src_meta_after: PrefixMetadata =
+            read_toml_file(&paths.game_prefix_dir("steam").join(PREFIX_MANIFEST)).unwrap();
+        assert_eq!(src_meta_after, src_meta);
+        let src_reg = fs::read_to_string(src_pfx.join("user.reg")).unwrap();
+        assert!(src_reg.contains("\"dxgi\""));
+        assert!(!src_reg.contains("Launcher.exe"));
+    }
+
+    #[test]
+    fn init_from_prefix_rejects_existing_self_clone_mismatch_and_missing_sources() {
+        let home = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+        seed_wine_and_base(&paths, "mock-wine", false);
+
+        let src_meta = seed_prefix_meta("steam", "mock-wine", "builtin", PrefixArch::Win64, true);
+        seed_prefix_with_meta(&paths, "steam", &src_meta);
+
+        // Target already exists without --recreate.
+        let existing_recipe = seed_recipe(
+            "target",
+            "mock-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Win64,
+        );
+        let target_pfx = seed_prefix_with_meta(
+            &paths,
+            "target",
+            &seed_prefix_meta("target", "mock-wine", "builtin", PrefixArch::Win64, true),
+        );
+        fs::write(target_pfx.join("keep.txt"), b"keep-target").unwrap();
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &existing_recipe,
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "steam".to_string(),
+                    snapshot_id: None,
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            PhotonError::InvalidInput(ref m)
+                if m.contains("already exists") && m.contains("--recreate")
+        ));
+        assert_eq!(fs::read(target_pfx.join("keep.txt")).unwrap(), b"keep-target");
+
+        // Self-clone without a snapshot.
+        let self_recipe = seed_recipe(
+            "selfclone",
+            "mock-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Win64,
+        );
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &self_recipe,
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "selfclone".to_string(),
+                    snapshot_id: None,
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            PhotonError::InvalidInput(ref m) if m.contains("itself")
+        ));
+
+        // Wine, arch, and headless_safe mismatches are all listed.
+        seed_wine_and_base(&paths, "other-wine", false);
+        let mut mismatch_recipe = seed_recipe(
+            "mismatch",
+            "other-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Wow64,
+        );
+        mismatch_recipe.prefix.headless_safe = false;
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &mismatch_recipe,
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "steam".to_string(),
+                    snapshot_id: None,
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            PhotonError::PrefixMismatch(ref m)
+                if m.contains("wine (") && m.contains("arch (") && m.contains("headless_safe (")
+        ));
+
+        // Missing source prefix.
+        let missing_recipe = seed_recipe(
+            "missing-target",
+            "mock-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Win64,
+        );
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &missing_recipe,
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "no-such".to_string(),
+                    snapshot_id: None,
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, PhotonError::PrefixNotFound(ref id) if id == "no-such"));
+
+        // Missing source snapshot.
+        let missing_snap_recipe = seed_recipe(
+            "missing-snap-target",
+            "mock-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Win64,
+        );
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &missing_snap_recipe,
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "steam".to_string(),
+                    snapshot_id: Some("nope".to_string()),
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            PhotonError::SnapshotNotFound { ref game_id, ref snapshot_id }
+                if game_id == "steam" && snapshot_id == "nope"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_from_prefix_rejects_symlinked_sources_and_system32() {
+        let home = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+        seed_wine_and_base(&paths, "mock-wine", false);
+
+        let outside = home.path().join("outside");
+        fs::create_dir_all(outside.join("pfx/drive_c/windows")).unwrap();
+        fs::write(outside.join("pfx/outside.txt"), b"outside").unwrap();
+
+        let make_recipe = |id: &str| {
+            seed_recipe(
+                id,
+                "mock-wine",
+                GraphicsBackendKind::Builtin,
+                None,
+                PrefixArch::Win64,
+            )
+        };
+        let clone_opts = |game: &str, snap: Option<&str>| InitOptions {
+            skip_deps: true,
+            recreate: false,
+            from_prefix: Some(PrefixCloneSource {
+                game_id: game.to_string(),
+                snapshot_id: snap.map(str::to_string),
+            }),
+        };
+
+        // 1. Symlinked source prefix directory.
+        let link_prefix_dir = paths.game_prefix_dir("link-prefix");
+        fs::create_dir_all(link_prefix_dir.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &link_prefix_dir).unwrap();
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &make_recipe("t1"),
+            clone_opts("link-prefix", None),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PhotonError::UnsafePath(_)), "{err}");
+
+        // 2. Symlinked source pfx directory.
+        let pfx_link_game = paths.game_prefix_dir("link-pfx");
+        fs::create_dir_all(&pfx_link_game).unwrap();
+        write_toml_file(
+            &pfx_link_game.join(PREFIX_MANIFEST),
+            &seed_prefix_meta("link-pfx", "mock-wine", "builtin", PrefixArch::Win64, true),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.join("pfx"), pfx_link_game.join("pfx")).unwrap();
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &make_recipe("t2"),
+            clone_opts("link-pfx", None),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PhotonError::UnsafePath(_)), "{err}");
+
+        // 3. Symlinked snapshot directory.
+        let snap_src_meta =
+            seed_prefix_meta("snap-link-src", "mock-wine", "builtin", PrefixArch::Win64, true);
+        let _snap_src_pfx = seed_prefix_with_meta(&paths, "snap-link-src", &snap_src_meta);
+        let snapshots_dir = paths.game_snapshots_dir("snap-link-src");
+        fs::create_dir_all(&snapshots_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, snapshots_dir.join("linked")).unwrap();
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &make_recipe("t3"),
+            clone_opts("snap-link-src", Some("linked")),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PhotonError::UnsafePath(_)), "{err}");
+
+        // 4. Symlinked snapshot pfx directory.
+        let snap_pfx_dir = paths.game_snapshot_dir("snap-link-src", "pfxlink");
+        fs::create_dir_all(&snap_pfx_dir).unwrap();
+        std::os::unix::fs::symlink(outside.join("pfx"), snap_pfx_dir.join("pfx")).unwrap();
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &make_recipe("t4"),
+            clone_opts("snap-link-src", Some("pfxlink")),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PhotonError::UnsafePath(_)), "{err}");
+
+        // 5. Symlinked system32 inside source prefix pfx.
+        let sys32_src_meta =
+            seed_prefix_meta("sys32-link", "mock-wine", "builtin", PrefixArch::Win64, true);
+        let sys32_pfx = seed_prefix_with_meta(&paths, "sys32-link", &sys32_src_meta);
+        fs::create_dir_all(sys32_pfx.join("drive_c/windows")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("pfx/drive_c/windows"),
+            sys32_pfx.join("drive_c/windows/system32"),
+        )
+        .unwrap();
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &make_recipe("t5"),
+            clone_opts("sys32-link", None),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PhotonError::UnsafePath(_)), "{err}");
+        assert!(!paths.game_prefix_dir("t5").join("pfx").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_from_prefix_dxmt_to_builtin_preserves_restored_stock_winemetal() {
+        let home = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+        seed_wine_and_base(&paths, "mock-wine", true);
+        seed_metal_view_wine_dirs(&paths, "mock-wine");
+
+        let base = paths.base_prefixes_dir().join("mock-wine");
+        fs::create_dir_all(base.join("drive_c/windows/system32")).unwrap();
+        fs::create_dir_all(base.join("drive_c/windows/syswow64")).unwrap();
+        fs::write(
+            base.join("drive_c/windows/system32/winemetal.dll"),
+            b"stock-winemetal",
+        )
+        .unwrap();
+
+        seed_dxmt_engine(
+            &paths,
+            "v0.81",
+            &[
+                ("d3d11.dll", b"dxmt-d3d11"),
+                ("dxgi.dll", b"dxmt-dxgi"),
+                ("winemetal.dll", b"dxmt-winemetal"),
+            ],
+        );
+        let src_recipe = seed_recipe(
+            "dxmt-src",
+            "mock-wine",
+            GraphicsBackendKind::Dxmt,
+            Some("v0.81"),
+            PrefixArch::Win64,
+        );
+        let src_summary = init_recipe_prefix(&paths, &src_recipe).expect("init dxmt source");
+        let src_sys32 = src_summary.prefix_dir.join("drive_c/windows/system32");
+        assert_eq!(
+            fs::read(src_sys32.join("winemetal.dll")).unwrap(),
+            b"dxmt-winemetal"
+        );
+        assert_eq!(
+            fs::read(src_sys32.join("winemetal.dll.bak")).unwrap(),
+            b"stock-winemetal"
+        );
+
+        let dst_recipe = seed_recipe(
+            "builtin-dst",
+            "mock-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Win64,
+        );
+        let dst_summary = init_recipe_prefix_with_options(
+            &paths,
+            &dst_recipe,
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "dxmt-src".to_string(),
+                    snapshot_id: None,
+                }),
+            },
+        )
+        .expect("clone dxmt -> builtin");
+
+        let dst_sys32 = dst_summary.prefix_dir.join("drive_c/windows/system32");
+        assert_eq!(
+            fs::read(dst_sys32.join("winemetal.dll")).unwrap(),
+            b"stock-winemetal"
+        );
+        assert!(fs::symlink_metadata(dst_sys32.join("winemetal.dll.bak")).is_err());
+
+        // Source DXMT prefix remains untouched.
+        assert_eq!(
+            fs::read(src_sys32.join("winemetal.dll")).unwrap(),
+            b"dxmt-winemetal"
+        );
+        assert_eq!(
+            fs::read(src_sys32.join("winemetal.dll.bak")).unwrap(),
+            b"stock-winemetal"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_from_prefix_d3dmetal_to_builtin_preserves_stock_winemetal_and_removes_metalfx_link()
+    {
+        let home = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+        seed_wine_and_base(&paths, "mock-wine", true);
+        seed_metal_view_wine_dirs(&paths, "mock-wine");
+
+        let base = paths.base_prefixes_dir().join("mock-wine");
+        fs::create_dir_all(base.join("drive_c/windows/system32")).unwrap();
+        fs::create_dir_all(base.join("drive_c/windows/syswow64")).unwrap();
+        fs::write(
+            base.join("drive_c/windows/system32/winemetal.dll"),
+            b"stock-winemetal-regular",
+        )
+        .unwrap();
+
+        let gptk_root = home.path().join("gptk");
+        let d3d_engine = seed_d3dmetal_engine(
+            &paths,
+            "gptk3",
+            &gptk_root,
+            &[
+                "d3d12.dll",
+                "d3d11.dll",
+                "dxgi.dll",
+                "nvngx-on-metalfx.dll",
+            ],
+        );
+        let src_recipe = seed_recipe(
+            "metal-src",
+            "mock-wine",
+            GraphicsBackendKind::D3dmetal,
+            Some("gptk3"),
+            PrefixArch::Win64,
+        );
+        let src_summary = init_recipe_prefix(&paths, &src_recipe).expect("init d3dmetal source");
+        let src_sys32 = src_summary.prefix_dir.join("drive_c/windows/system32");
+        let src_winemetal_meta = fs::symlink_metadata(src_sys32.join("winemetal.dll")).unwrap();
+        assert!(src_winemetal_meta.is_file());
+        assert!(!src_winemetal_meta.file_type().is_symlink());
+        assert_eq!(
+            fs::read(src_sys32.join("winemetal.dll")).unwrap(),
+            b"stock-winemetal-regular"
+        );
+        assert!(fs::symlink_metadata(src_sys32.join("winemetal.dll.bak")).is_err());
+        assert_eq!(
+            fs::read_link(src_sys32.join("nvngx-on-metalfx.dll")).unwrap(),
+            d3d_engine.wine_x64_dir.join("nvngx-on-metalfx.dll")
+        );
+
+        let dst_recipe = seed_recipe(
+            "builtin-dst",
+            "mock-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Win64,
+        );
+        let dst_summary = init_recipe_prefix_with_options(
+            &paths,
+            &dst_recipe,
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "metal-src".to_string(),
+                    snapshot_id: None,
+                }),
+            },
+        )
+        .expect("clone d3dmetal -> builtin");
+
+        let dst_sys32 = dst_summary.prefix_dir.join("drive_c/windows/system32");
+        let dst_winemetal_meta = fs::symlink_metadata(dst_sys32.join("winemetal.dll")).unwrap();
+        assert!(dst_winemetal_meta.is_file());
+        assert!(!dst_winemetal_meta.file_type().is_symlink());
+        assert_eq!(
+            fs::read(dst_sys32.join("winemetal.dll")).unwrap(),
+            b"stock-winemetal-regular"
+        );
+        assert!(fs::symlink_metadata(dst_sys32.join("nvngx-on-metalfx.dll")).is_err());
+
+        // Source D3DMetal prefix remains untouched.
+        assert_eq!(
+            fs::read(src_sys32.join("winemetal.dll")).unwrap(),
+            b"stock-winemetal-regular"
+        );
+        assert!(
+            fs::symlink_metadata(src_sys32.join("nvngx-on-metalfx.dll"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_from_prefix_dxmt_to_builtin_removes_dxmt_only_regular_files() {
+        let home = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+        seed_wine_and_base(&paths, "mock-wine", true);
+        seed_metal_view_wine_dirs(&paths, "mock-wine");
+
+        let base = paths.base_prefixes_dir().join("mock-wine");
+        fs::create_dir_all(base.join("drive_c/windows/system32")).unwrap();
+        fs::create_dir_all(base.join("drive_c/windows/syswow64")).unwrap();
+        fs::write(
+            base.join("drive_c/windows/system32/d3d11.dll"),
+            b"stock-d3d11",
+        )
+        .unwrap();
+        fs::write(base.join("drive_c/windows/system32/dxgi.dll"), b"stock-dxgi").unwrap();
+
+        seed_dxmt_engine(
+            &paths,
+            "v0.81",
+            &[
+                ("d3d11.dll", b"dxmt-d3d11"),
+                ("dxgi.dll", b"dxmt-dxgi"),
+                ("winemetal.dll", b"dxmt-winemetal"),
+                ("nvngx.dll", b"dxmt-nvngx"),
+            ],
+        );
+        let src_recipe = seed_recipe(
+            "dxmt-src",
+            "mock-wine",
+            GraphicsBackendKind::Dxmt,
+            Some("v0.81"),
+            PrefixArch::Win64,
+        );
+        let src_summary = init_recipe_prefix(&paths, &src_recipe).expect("init dxmt source");
+        let src_sys32 = src_summary.prefix_dir.join("drive_c/windows/system32");
+        for (name, bytes) in [
+            ("winemetal.dll", b"dxmt-winemetal".as_slice()),
+            ("nvngx.dll", b"dxmt-nvngx".as_slice()),
+        ] {
+            let meta = fs::symlink_metadata(src_sys32.join(name)).unwrap();
+            assert!(meta.is_file());
+            assert!(!meta.file_type().is_symlink());
+            assert_eq!(fs::read(src_sys32.join(name)).unwrap(), bytes);
+            assert!(fs::symlink_metadata(src_sys32.join(format!("{name}.bak"))).is_err());
+        }
+
+        let dst_recipe = seed_recipe(
+            "builtin-dst",
+            "mock-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Win64,
+        );
+        let dst_summary = init_recipe_prefix_with_options(
+            &paths,
+            &dst_recipe,
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "dxmt-src".to_string(),
+                    snapshot_id: None,
+                }),
+            },
+        )
+        .expect("clone dxmt -> builtin");
+
+        let dst_sys32 = dst_summary.prefix_dir.join("drive_c/windows/system32");
+        assert!(fs::symlink_metadata(dst_sys32.join("winemetal.dll")).is_err());
+        assert!(fs::symlink_metadata(dst_sys32.join("nvngx.dll")).is_err());
+
+        // Source DXMT prefix remains untouched.
+        assert_eq!(
+            fs::read(src_sys32.join("winemetal.dll")).unwrap(),
+            b"dxmt-winemetal"
+        );
+        assert_eq!(fs::read(src_sys32.join("nvngx.dll")).unwrap(), b"dxmt-nvngx");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_from_snapshot_rejects_symlinked_prefix_and_snapshots_ancestors() {
+        let home = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+        seed_wine_and_base(&paths, "mock-wine", false);
+
+        let make_recipe = |id: &str| {
+            seed_recipe(
+                id,
+                "mock-wine",
+                GraphicsBackendKind::Builtin,
+                None,
+                PrefixArch::Win64,
+            )
+        };
+        let clone_opts = |game: &str, snap: &str| InitOptions {
+            skip_deps: true,
+            recreate: false,
+            from_prefix: Some(PrefixCloneSource {
+                game_id: game.to_string(),
+                snapshot_id: Some(snap.to_string()),
+            }),
+        };
+
+        // Symlinked `prefixes/<game>` ancestor with a valid snapshot behind it.
+        let outside_game = home.path().join("outside-game");
+        let outside_snap = outside_game.join("snapshots/installed");
+        fs::create_dir_all(outside_snap.join("pfx/drive_c/windows/system32")).unwrap();
+        write_toml_file(
+            &outside_snap.join(SNAPSHOT_MANIFEST),
+            &SnapshotMetadata {
+                id: "installed".to_string(),
+                game_id: "ancestor-link".to_string(),
+                created_at_unix: 0,
+                note: None,
+                prefix: seed_prefix_meta(
+                    "ancestor-link",
+                    "mock-wine",
+                    "builtin",
+                    PrefixArch::Win64,
+                    true,
+                ),
+            },
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            &outside_game,
+            paths.game_prefix_dir("ancestor-link"),
+        )
+        .unwrap();
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &make_recipe("snap-ancestor-target"),
+            clone_opts("ancestor-link", "installed"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PhotonError::UnsafePath(_)), "{err}");
+        assert!(
+            !paths
+                .game_prefix_dir("snap-ancestor-target")
+                .join("pfx")
+                .exists()
+        );
+
+        // Symlinked `prefixes/<game>/snapshots` ancestor with a valid snapshot behind it.
+        let game_dir = paths.game_prefix_dir("snapdir-link");
+        fs::create_dir_all(&game_dir).unwrap();
+        let outside_snapshots = home.path().join("outside-snapshots");
+        let outside_snap = outside_snapshots.join("installed");
+        fs::create_dir_all(outside_snap.join("pfx/drive_c/windows/system32")).unwrap();
+        write_toml_file(
+            &outside_snap.join(SNAPSHOT_MANIFEST),
+            &SnapshotMetadata {
+                id: "installed".to_string(),
+                game_id: "snapdir-link".to_string(),
+                created_at_unix: 0,
+                note: None,
+                prefix: seed_prefix_meta(
+                    "snapdir-link",
+                    "mock-wine",
+                    "builtin",
+                    PrefixArch::Win64,
+                    true,
+                ),
+            },
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_snapshots, game_dir.join("snapshots")).unwrap();
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &make_recipe("snapdir-target"),
+            clone_opts("snapdir-link", "installed"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PhotonError::UnsafePath(_)), "{err}");
+        assert!(!paths.game_prefix_dir("snapdir-target").join("pfx").exists());
+    }
+
+    #[test]
+    fn init_from_prefix_validates_clone_source_fields_and_snapshot_prefix_game_id() {
+        let home = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+        seed_wine_and_base(&paths, "mock-wine", false);
+
+        let make_recipe = |id: &str| {
+            seed_recipe(
+                id,
+                "mock-wine",
+                GraphicsBackendKind::Builtin,
+                None,
+                PrefixArch::Win64,
+            )
+        };
+
+        // Invalid game_id passed in directly (bypassing PrefixCloneSource::parse).
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &make_recipe("validate-game"),
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "../evil".to_string(),
+                    snapshot_id: None,
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, PhotonError::InvalidGameId(_)), "{err}");
+
+        // Invalid snapshot_id passed in directly.
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &make_recipe("validate-snap"),
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "steam".to_string(),
+                    snapshot_id: Some("../bad".to_string()),
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, PhotonError::InvalidSnapshotId(_)), "{err}");
+
+        // Snapshot whose embedded prefix metadata belongs to a different game.
+        let snap_dir = paths.game_snapshot_dir("steam", "badmeta");
+        fs::create_dir_all(snap_dir.join("pfx/drive_c/windows/system32")).unwrap();
+        write_toml_file(
+            &snap_dir.join(SNAPSHOT_MANIFEST),
+            &SnapshotMetadata {
+                id: "badmeta".to_string(),
+                game_id: "steam".to_string(),
+                created_at_unix: 0,
+                note: None,
+                prefix: seed_prefix_meta(
+                    "other-game",
+                    "mock-wine",
+                    "builtin",
+                    PrefixArch::Win64,
+                    true,
+                ),
+            },
+        )
+        .unwrap();
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &make_recipe("validate-snap-meta"),
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "steam".to_string(),
+                    snapshot_id: Some("badmeta".to_string()),
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, PhotonError::CorruptManifest(_)), "{err}");
+        assert!(!paths.game_prefix_dir("validate-snap-meta").join("pfx").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_from_prefix_rejects_symlinked_user_reg() {
+        let home = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+        seed_wine_and_base(&paths, "mock-wine", false);
+
+        let src_meta = seed_prefix_meta("steam", "mock-wine", "builtin", PrefixArch::Win64, true);
+        let src_pfx = seed_prefix_with_meta(&paths, "steam", &src_meta);
+        let external = home.path().join("external-user.reg");
+        fs::write(&external, b"EXTERNAL-USER-REG").unwrap();
+        std::os::unix::fs::symlink(&external, src_pfx.join("user.reg")).unwrap();
+
+        let recipe = seed_recipe(
+            "symlink-userreg-target",
+            "mock-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Win64,
+        );
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &recipe,
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "steam".to_string(),
+                    snapshot_id: None,
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, PhotonError::UnsafePath(_)), "{err}");
+        assert!(
+            !paths
+                .game_prefix_dir("symlink-userreg-target")
+                .join("pfx")
+                .exists()
+        );
+        assert_eq!(fs::read(&external).unwrap(), b"EXTERNAL-USER-REG");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_rejects_symlinked_target_prefix_and_pfx() {
+        let home = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None).unwrap();
+        paths.ensure_dirs().unwrap();
+        seed_wine_and_base(&paths, "mock-wine", false);
+
+        let make_recipe = |id: &str| {
+            seed_recipe(
+                id,
+                "mock-wine",
+                GraphicsBackendKind::Builtin,
+                None,
+                PrefixArch::Win64,
+            )
+        };
+        let init_opts = || InitOptions {
+            skip_deps: true,
+            recreate: false,
+            from_prefix: None,
+        };
+
+        // Symlinked target `prefixes/<target>` pointing at a valid existing prefix.
+        let outside_target = home.path().join("outside-target");
+        fs::create_dir_all(outside_target.join("pfx/drive_c/windows/system32")).unwrap();
+        write_toml_file(
+            &outside_target.join(PREFIX_MANIFEST),
+            &seed_prefix_meta(
+                "target-link",
+                "mock-wine",
+                "builtin",
+                PrefixArch::Win64,
+                true,
+            ),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_target, paths.game_prefix_dir("target-link"))
+            .unwrap();
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &make_recipe("target-link"),
+            init_opts(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PhotonError::UnsafePath(_)), "{err}");
+
+        // Symlinked target `prefixes/<target>/pfx` pointing at a valid existing prefix.
+        let target_dir = paths.game_prefix_dir("target-pfx-link");
+        fs::create_dir_all(&target_dir).unwrap();
+        write_toml_file(
+            &target_dir.join(PREFIX_MANIFEST),
+            &seed_prefix_meta(
+                "target-pfx-link",
+                "mock-wine",
+                "builtin",
+                PrefixArch::Win64,
+                true,
+            ),
+        )
+        .unwrap();
+        let outside_pfx = home.path().join("outside-pfx");
+        fs::create_dir_all(outside_pfx.join("drive_c/windows/system32")).unwrap();
+        std::os::unix::fs::symlink(&outside_pfx, target_dir.join("pfx")).unwrap();
+        let err = init_recipe_prefix_with_options(
+            &paths,
+            &make_recipe("target-pfx-link"),
+            init_opts(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PhotonError::UnsafePath(_)), "{err}");
     }
 }

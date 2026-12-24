@@ -87,12 +87,27 @@ fn copy_matching_files_with_backup(
             } else {
                 let bak_name = format!("{}.bak", file_name.to_string_lossy());
                 let bak_file = dst_dir.join(bak_name);
-                if !bak_file.exists() {
-                    fs::copy(&dst_file, &bak_file).map_err(|source| PhotonError::Io {
-                        path: bak_file.clone(),
-                        source,
-                    })?;
-                    let _ = make_writable_no_follow(&bak_file);
+                match fs::symlink_metadata(&bak_file) {
+                    Ok(bak_meta) if bak_meta.file_type().is_symlink() => {
+                        return Err(PhotonError::UnsafePath(format!(
+                            "refusing to write backup through symlink: {}",
+                            bak_file.display()
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                        fs::copy(&dst_file, &bak_file).map_err(|source| PhotonError::Io {
+                            path: bak_file.clone(),
+                            source,
+                        })?;
+                        let _ = make_writable_no_follow(&bak_file);
+                    }
+                    Err(source) => {
+                        return Err(PhotonError::Io {
+                            path: bak_file,
+                            source,
+                        });
+                    }
                 }
                 make_writable_no_follow(&dst_file)?;
             }
@@ -416,5 +431,59 @@ mod tests {
         assert!(!fs::symlink_metadata(&dst_link).unwrap().file_type().is_symlink());
         assert_eq!(fs::read(&dst_link).unwrap(), b"new-dll");
         assert_eq!(fs::read(&external_file).unwrap(), b"DO-NOT-TOUCH");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dxmt_rejects_symlinked_bak_without_touching_target() {
+        // Dangling backup symlink.
+        {
+            let external = TempDir::new().unwrap();
+            let external_target = external.path().join("dangling-target.dll");
+
+            let dxmt_tmp = TempDir::new().unwrap();
+            write_file(&dxmt_tmp.path().join("x86_64-windows/d3d11.dll"), b"new-dll");
+
+            let prefix_tmp = TempDir::new().unwrap();
+            let sys32 = prefix_tmp.path().join("drive_c/windows/system32");
+            fs::create_dir_all(&sys32).unwrap();
+            fs::write(sys32.join("d3d11.dll"), b"orig-dll").unwrap();
+            std::os::unix::fs::symlink(&external_target, sys32.join("d3d11.dll.bak")).unwrap();
+
+            let backend = DxmtBackend::new("v0.81".to_string(), dxmt_tmp.path().to_path_buf());
+            let err = backend
+                .install_to_prefix(prefix_tmp.path(), PrefixArch::Win64)
+                .expect_err("dangling bak symlink must fail");
+            assert!(matches!(err, PhotonError::UnsafePath(_)), "{err}");
+            assert!(
+                fs::symlink_metadata(&external_target).is_err(),
+                "external dangling target must not be created"
+            );
+            assert_eq!(fs::read(sys32.join("d3d11.dll")).unwrap(), b"orig-dll");
+        }
+
+        // Live backup symlink.
+        {
+            let external = TempDir::new().unwrap();
+            let external_target = external.path().join("live-target.dll");
+            fs::write(&external_target, b"EXTERNAL-KEEP").unwrap();
+
+            let dxmt_tmp = TempDir::new().unwrap();
+            write_file(&dxmt_tmp.path().join("x86_64-windows/d3d11.dll"), b"new-dll");
+
+            let prefix_tmp = TempDir::new().unwrap();
+            let sys32 = prefix_tmp.path().join("drive_c/windows/system32");
+            fs::create_dir_all(&sys32).unwrap();
+            fs::write(sys32.join("d3d11.dll"), b"orig-dll").unwrap();
+            std::os::unix::fs::symlink(&external_target, sys32.join("d3d11.dll.bak")).unwrap();
+
+            let backend = DxmtBackend::new("v0.81".to_string(), dxmt_tmp.path().to_path_buf());
+            let err = backend
+                .install_to_prefix(prefix_tmp.path(), PrefixArch::Win64)
+                .expect_err("live bak symlink must fail");
+            assert!(matches!(err, PhotonError::UnsafePath(_)), "{err}");
+            assert_eq!(fs::read(&external_target).unwrap(), b"EXTERNAL-KEEP");
+            assert_eq!(fs::read(sys32.join("d3d11.dll")).unwrap(), b"orig-dll");
+        }
     }
 }

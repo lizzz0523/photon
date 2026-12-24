@@ -128,6 +128,19 @@ photon run celeste64 --hud
 
 > **提示**：如果你的 `.toml` 配方保存在 `config/recipes/` 之外，也可以直接将文件路径（如 `./celeste64.toml`）传给 `validate`、`init` 或 `run`。
 
+如需为多个 Steam 游戏复用同一个已登录/已安装的共享前缀，同时保持各自独立隔离，可从现有前缀或快照 CoW 克隆：
+
+```bash
+# 从已有前缀克隆（GAME）
+photon init mygame --from-prefix steam --skip-deps
+
+# 从指定快照克隆（GAME:SNAPSHOT）
+photon init mygame --from-prefix steam:installed --skip-deps
+
+# 替换已存在的目标前缀（保留目标自身的 snapshots/）
+photon init mygame --from-prefix steam:installed --skip-deps --recreate
+```
+
 ### 5. 快照回滚
 
 ```bash
@@ -278,7 +291,7 @@ photon engine import d3dmetal --id gptk --path /path/to/game-porting-toolkit
 | | `photon recipe sync [--source <url\|dir>] [--no-proxy]` | 同步社区/本地配方索引到缓存 |
 | | `photon recipe search [query]` | 搜索已缓存的社区配方索引 |
 | | `photon recipe apply <id> --game-dir <dir> [--source] [--force] [--no-proxy]` | 下载、校验 SHA256 并绑定到本地游戏目录 |
-| **容器与运行** | `photon init <recipe> [--skip-deps] [--recreate]` | 构建 CoW Overlay、初始化 Prefix；`--recreate` 按新配方重建并保留 `snapshots/` |
+| **容器与运行** | `photon init <recipe> [--skip-deps] [--recreate] [--from-prefix <game_id>[:<snapshot>]]` | 构建 CoW Overlay、初始化 Prefix；`--recreate` 按新配方重建并保留 `snapshots/`；`--from-prefix` 从已有前缀或快照 CoW 克隆独立前缀（可跨图形后端切换并自动清理旧后端 DLL；目标已存在时需配合 `--recreate`） |
 | | `photon run <recipe> [--hud\|--no-hud] [--debug <preset\|spec>] [--dry-run] [--timeout <s>] [--override-exe <exe>] [-- <args>...]` | 启动游戏并完整记录日志（`--debug` 预设：`dll`/`err`/`audio`/`all`；超时退出码 `124`，中断 `130`） |
 | | `photon prefix rm <game_id>` | 删除游戏 Prefix 目录 |
 | | `photon prefix reset <game_id>` | 从 `base_prefix` 重置 Prefix（保留 `snapshots/`） |
