@@ -1,0 +1,72 @@
+# Photon 开发与实机排障常青笔记
+
+本文档记录 Phase 4 之后沉淀的本地环境约定、核心工程约束与真实游戏排障结论，方便后续开发直接上手。历史里程碑文档（`phase1`–`phase4`）保持归档原状。
+
+## 1. 本地隔离运行环境约定（`.photon/`，已加入 `.gitignore`）
+
+开发与实机验证建议将全部运行期资产集中隔离在仓库根目录 `.photon/`（不会污染系统 `$HOME`、`brew`、`python`、`npm`）：
+
+```text
+.photon/
+├── home/                   # 统一的 PHOTON_HOME（config/、data/、cache/）
+│   ├── config/recipes/     # 本地游戏/启动器配置（如 steam.toml、celeste64.toml）
+│   ├── data/engines/       # 已注册的 wine / dxmt / d3dmetal 引擎
+│   └── data/prefixes/      # 游戏 Prefix 与 APFS 快照
+├── external/
+│   ├── gptk-3.0/           # 可选：本地 Apple GPTK 3.0 redist/（零拷贝软链接挂载）
+│   └── wine-support-lib/   # 可选：顶层 *.dylib（提供 libfreetype.6.dylib、libgnutls.30.dylib）
+└── games/
+    └── <game_id>/          # 可选：独立游戏目录
+```
+
+> **重要保护约束**：对已登录或已下载游戏的共享 Steam 前缀，严禁随意执行 `photon init <id> --recreate` 或 `photon prefix rm <id>`，以免清除登录态、游戏文件、存档与快照。
+
+日常使用入口：
+
+```bash
+export PHOTON_HOME="$PWD/.photon/home"
+./target/release/photon doctor
+./target/release/photon run steam
+./target/release/photon run celeste64
+./target/release/photon tui
+```
+
+## 2. Phase 4 之后的关键架构与排障沉淀
+
+- **`headless_safe` 默认为 `false`**：`PrefixConfig.headless_safe` 仅作为显式 opt-in；全局开启会禁用崩溃弹窗与 `mshtml`/Mono 提示，导致部分 `.NET Framework` 或内嵌浏览器游戏运行异常。
+- **原子重建与统一 `<RECIPE>` 参数**：`photon init <recipe> --recreate` 在原子重建前缀时保留 `snapshots/`；`validate`、`init`、`run` 均统一支持直接传入裸 `game_id` 或配置文件路径。
+- **macOS CJK 字体替换（`src/prefix/registry.rs`）**：Wine 的 `win32u.so` 已通过 CoreText 自动索引 macOS 中文字体（如 `STHeiti`）。基础前缀初始化仅写入纯注册表 `HKCU\Software\Wine\Fonts\Replacements`（映射常见 Windows 中文字体名到 `STHeiti`），**严禁向 `drive_c/windows/Fonts/` 软链接系统 `.ttc`/`.ttf`**；写入前需校验 `user.reg`/`system.reg` 不是符号链接。
+- **D3DMetal 3（`src/backend/d3dmetal.rs` & `src/runner.rs`）**：
+  - GPTK 3.0 的 `d3d12.dll` / `d3d11.dll` / `dxgi.dll` 是调用 `__wine_unix_call` 的 Wine builtin PE DLL，`install_to_overlay()` 必须同步挂载 `lib/wine/x86_64-unix/*.so`（校验非悬空链接，目录缺失时回退链接 `libd3dshared.dylib`），并在 `stamp()` 中纳入 `x86_64_unix_present` 与 `.so` 清单以自动使旧 overlay 失效。
+  - `DYLD_FALLBACK_LIBRARY_PATH` 采用合并策略：后端 `external_dir` 在前，用户 `[env]` 条目居中，`/usr/lib` 兜底，去重且不互相覆盖。
+- **真实游戏排障结论**：
+  - **Celeste 64（`.NET 8` + OpenGL 4.1 on Metal）**：在 Wine 10 + Rosetta 2 下设置 `DOTNET_EnableWriteXorExecute = "0"` 即可消除加载 `FosterPlatform.dll` 后的 W^X 卡住问题。配方见 [`recipes/games/celeste64.toml`](../recipes/games/celeste64.toml)。
+  - **Order of the Sinking Star（纯 DX12 `12_0`，Steam WoW64 共享前缀 + D3DMetal 3）**：
+    - D3DMetal 的 GPU 错误输出在 macOS Unified Log 而非 stderr，排查黑屏/挂起优先用 `/usr/bin/log show` 检索 `D3DMetal` / `kIOGPUCommandBufferCallbackError`。
+    - 设置 `D3DM_VENDOR_ID = "0x8086"` 可让游戏关闭 `USE_LOOP_SCALARIZATION`（shader flags `11264 -> 9216`），彻底消除第 1 帧 Metal `kIOGPUCommandBufferCallbackErrorHang`。
+    - `[process_overrides.dll_overrides]` 保持 `steamwebhelper.exe = "d3d11,dxgi=b"`，并为 `sinking_star.exe` 禁用 `gameoverlayrenderer64=d`。配方见 [`recipes/games/order-of-the-sinking-star.toml`](../recipes/games/order-of-the-sinking-star.toml)。
+  - **Steam CEF 代理**：Windows `steamwebhelper.exe` 不读取 Unix `http_proxy` 环境变量，如遇商店打不开需使用系统级 TUN 代理并重启 Steam。
+  - **Sikarugir 10.0 依赖库警告**：`WS12WineSikarugir10.0_8` 缺少 `libfreetype.6.dylib` 与 `libgnutls.30.dylib`，已通过 `.photon/external/wine-support-lib` 配合 `DYLD_FALLBACK_LIBRARY_PATH` 消除。
+
+## 3. 代码质量与测试红线
+
+- **分支与提交**：默认分支为 `main`；除非用户明确要求，否则不要执行 `git push`。
+- **工程基线**：Rust 2024 Edition；`0 unsafe`；生产代码 `0 unwrap()`/`expect()`；`0 tokio`；`cargo clippy --offline --all-targets -- -D warnings` 必须零告警。
+- **常用校验命令**：
+  ```bash
+  cargo test --offline --lib
+  cargo test --offline --test cli_integration      # 需允许绑定本地 loopback 端口
+  cargo clippy --offline --all-targets -- -D warnings
+  ./target/release/photon recipe validate-all recipes/
+  ```
+  注：`src/runner.rs` 中的 `shared_mode_wait_timeout_returns_promptly_without_pipe_deadlock` 在高并发下偶发时序波动，失败时先重跑一次确认。
+- **禁止假阳性测试**：每条测试必须真正校验生产逻辑——若对应实现回退或损坏，测试必须失败。优先使用真实临时目录、注册表读写与本地 loopback server。
+- **严格工作区隔离**：不要污染全局 `$HOME`、`brew`、`python`、`npm`；所有本地运行资产与下载均放在 `.photon/` 或 `TempDir` 内。
+- **根因优先**：遇到兼容性问题时定位并修复根因（或通过声明式配置解决），不要用脏 hack 或换游戏绕过。
+
+## 4. 文档索引
+
+- 用户入口与命令速查：[`README.md`](../README.md)
+- 配方仓库说明与实机测试清单：[`recipes/README.md`](../recipes/README.md)
+- 需求与技术方案：[`docs/requirements.md`](requirements.md)
+- 历史阶段设计与完成记录：[`phase1-status.md`](phase1-status.md)、[`phase2-design.md`](phase2-design.md)、[`phase2-status.md`](phase2-status.md)、[`phase3-design.md`](phase3-design.md)、[`phase3-status.md`](phase3-status.md)、[`phase4-design.md`](phase4-design.md)、[`phase4-status.md`](phase4-status.md)
