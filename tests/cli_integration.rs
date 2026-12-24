@@ -1148,7 +1148,7 @@ fn d3dmetal_external_import_dry_run_inspect_and_safe_remove() {
             .success()
     );
 
-    // Mock external GPTK directory
+    // Mock external GPTK directory (including GPTK 3.0 x86_64-unix/*.so symlinks)
     let gptk = tmp.path().join("mock-gptk");
     fs::create_dir_all(gptk.join("redist/lib/external/D3DMetal.framework")).unwrap();
     fs::write(gptk.join("redist/lib/external/libd3dshared.dylib"), b"dylib").unwrap();
@@ -1156,6 +1156,17 @@ fn d3dmetal_external_import_dry_run_inspect_and_safe_remove() {
     fs::write(gptk.join("redist/lib/wine/x86_64-windows/d3d12.dll"), b"d3d12").unwrap();
     fs::write(gptk.join("redist/lib/wine/x86_64-windows/d3d11.dll"), b"d3d11").unwrap();
     fs::write(gptk.join("redist/lib/wine/x86_64-windows/dxgi.dll"), b"dxgi").unwrap();
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(gptk.join("redist/lib/wine/x86_64-unix")).unwrap();
+        for so in ["d3d12.so", "d3d11.so", "dxgi.so"] {
+            std::os::unix::fs::symlink(
+                "../../external/libd3dshared.dylib",
+                gptk.join("redist/lib/wine/x86_64-unix").join(so),
+            )
+            .unwrap();
+        }
+    }
 
     // 1. import d3dmetal
     let imp = photon_cmd(&home)
@@ -1244,6 +1255,49 @@ headless_safe = true
     assert!(dry_txt.contains("d3d12=n,b"));
     assert!(dry_txt.contains("dxgi=n,b"));
     assert!(dry_txt.contains("MTL_HUD_ENABLED=1"));
+
+    // 3b. User DYLD_FALLBACK_LIBRARY_PATH with duplicate & trailing-slash /usr/lib/ merges cleanly
+    let merged_recipe = tmp.path().join("d3dmetal-dyld.toml");
+    fs::write(
+        &merged_recipe,
+        format!(
+            "schema_version = 1\n\
+             [game]\n\
+             id = \"gptk-dyld\"\n\
+             exe = \"game.exe\"\n\
+             [engine]\n\
+             wine = \"sikarugir-10.0_8\"\n\
+             sync = \"auto\"\n\
+             [graphics]\n\
+             backend = \"d3dmetal\"\n\
+             version = \"gptk2\"\n\
+             hud = false\n\
+             [env]\n\
+             DYLD_FALLBACK_LIBRARY_PATH = \"/custom/lib/:/usr/lib/:{}/:/custom/lib\"\n",
+            gptk.join("redist/lib/external").display()
+        ),
+    )
+    .unwrap();
+    let dry_merged = photon_cmd(&home)
+        .args(["run"])
+        .arg(&merged_recipe)
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+    assert!(
+        dry_merged.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry_merged.stderr)
+    );
+    let merged_txt = String::from_utf8_lossy(&dry_merged.stdout);
+    let expected_merged = format!(
+        "DYLD_FALLBACK_LIBRARY_PATH={}:/custom/lib:/usr/lib",
+        gptk.join("redist/lib/external").display()
+    );
+    assert!(
+        merged_txt.lines().any(|l| l.trim() == expected_merged),
+        "expected line `{expected_merged}` in:\n{merged_txt}"
+    );
 
     // 4. engine rm refused while in use, succeeds with --force (without touching external gptk!)
     let pfx_dir = home.join("data/prefixes/gptk-game");

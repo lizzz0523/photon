@@ -209,18 +209,24 @@ pub fn resolve_workdir(
 
 fn merge_dyld_fallback_library_path(backend_val: &str, user_val: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
+    let mut seen_norms: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut has_usr_lib = false;
     for raw in backend_val.split(':').chain(user_val.split(':')) {
         let entry = raw.trim();
         if entry.is_empty() {
             continue;
         }
-        if entry == "/usr/lib" {
+        let norm = if entry == "/" {
+            "/"
+        } else {
+            entry.trim_end_matches('/')
+        };
+        if norm == "/usr/lib" {
             has_usr_lib = true;
             continue;
         }
-        if !parts.iter().any(|p| p == entry) {
-            parts.push(entry.to_string());
+        if seen_norms.insert(norm.to_string()) {
+            parts.push(norm.to_string());
         }
     }
     if has_usr_lib {
@@ -363,15 +369,22 @@ pub fn build_launch_plan(
     let effective_hud = opts.hud.unwrap_or(recipe.graphics.hud);
     for (k, v) in backend.env_vars(paths, effective_hud) {
         if k == "DYLD_FALLBACK_LIBRARY_PATH" {
-            let existing_key = env
+            let matching_keys: Vec<String> = env
                 .keys()
-                .find(|ek| ek.eq_ignore_ascii_case("DYLD_FALLBACK_LIBRARY_PATH"))
-                .cloned();
-            let user_val = existing_key.as_deref().and_then(|ek| env.remove(ek));
-            let merged = match user_val.as_deref() {
-                Some(u) if !u.trim().is_empty() => merge_dyld_fallback_library_path(&v, u),
-                _ => v,
-            };
+                .filter(|ek| ek.eq_ignore_ascii_case("DYLD_FALLBACK_LIBRARY_PATH"))
+                .cloned()
+                .collect();
+            let mut user_vals: Vec<String> = Vec::new();
+            for ek in matching_keys {
+                if let Some(val) = env.remove(&ek) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        user_vals.push(trimmed.to_string());
+                    }
+                }
+            }
+            let combined_user = user_vals.join(":");
+            let merged = merge_dyld_fallback_library_path(&v, &combined_user);
             env.insert(k, merged);
         } else {
             env.insert(k, v);
@@ -1502,6 +1515,93 @@ mod tests {
             Some(expected.as_str())
         );
         assert_eq!(plan.env.get("MTL_HUD_ENABLED").map(String::as_str), Some("1"));
+
+        // 1. Single lowercase key -> merged into canonical uppercase key, lowercase removed.
+        let mut r_lower = base_recipe(SyncMode::Auto, false);
+        r_lower.graphics.backend = GraphicsBackendKind::D3dmetal;
+        r_lower.graphics.version = Some("gptk-3.0".to_string());
+        r_lower.env.insert(
+            "dyld_fallback_library_path".to_string(),
+            "/custom/lib/:/usr/lib/:/extra/lib".to_string(),
+        );
+        let p_lower = build_launch_plan(
+            &paths,
+            &r_lower,
+            &mock_wine(true, true),
+            &backend,
+            mock_targets(),
+            &RunOptions::default(),
+        )
+        .unwrap();
+        assert!(!p_lower.env.contains_key("dyld_fallback_library_path"));
+        assert_eq!(
+            p_lower.env.get("DYLD_FALLBACK_LIBRARY_PATH").map(String::as_str),
+            Some(format!("{}:/custom/lib:/extra/lib:/usr/lib", ext_dir.display()).as_str())
+        );
+
+        // 2. Multiple case-variant keys -> both merged deterministically, no orphan keys left.
+        let mut r_multi = base_recipe(SyncMode::Auto, false);
+        r_multi.graphics.backend = GraphicsBackendKind::D3dmetal;
+        r_multi.graphics.version = Some("gptk-3.0".to_string());
+        r_multi
+            .env
+            .insert("DYLD_FALLBACK_LIBRARY_PATH".to_string(), "/first/lib:/usr/lib/".to_string());
+        r_multi
+            .env
+            .insert("dyld_fallback_library_path".to_string(), "/second/lib:/first/lib/".to_string());
+        let p_multi = build_launch_plan(
+            &paths,
+            &r_multi,
+            &mock_wine(true, true),
+            &backend,
+            mock_targets(),
+            &RunOptions::default(),
+        )
+        .unwrap();
+        assert!(!p_multi.env.contains_key("dyld_fallback_library_path"));
+        assert_eq!(
+            p_multi.env.get("DYLD_FALLBACK_LIBRARY_PATH").map(String::as_str),
+            Some(format!("{}:/first/lib:/second/lib:/usr/lib", ext_dir.display()).as_str())
+        );
+
+        // 3. Empty / whitespace / "::" user value -> clean backend value.
+        for empty in ["", "   ", "::", " : : "] {
+            assert_eq!(
+                merge_dyld_fallback_library_path(&format!("{}:/usr/lib/", ext_dir.display()), empty),
+                format!("{}:/usr/lib", ext_dir.display())
+            );
+        }
+
+        // 4. User value without /usr/lib AND with trailing-slash /usr/lib/ & /custom/lib/
+        assert_eq!(
+            merge_dyld_fallback_library_path("/b/one:/b/two", "/custom/lib/"),
+            "/b/one:/b/two:/custom/lib"
+        );
+        assert_eq!(
+            merge_dyld_fallback_library_path("/b/one:/b/two:/usr/lib", "/usr/lib/:/custom/lib/:/custom/lib"),
+            "/b/one:/b/two:/custom/lib:/usr/lib"
+        );
+
+        // 5. Non-D3DMetal backend (builtin) leaves user DYLD_FALLBACK_LIBRARY_PATH untouched.
+        let mut r_builtin = base_recipe(SyncMode::Auto, false);
+        r_builtin.graphics.backend = GraphicsBackendKind::Builtin;
+        r_builtin.graphics.version = None;
+        r_builtin
+            .env
+            .insert("DYLD_FALLBACK_LIBRARY_PATH".to_string(), "/raw/user/lib:/usr/lib/".to_string());
+        let p_builtin = build_launch_plan(
+            &paths,
+            &r_builtin,
+            &mock_wine(true, true),
+            &crate::backend::builtin::BuiltinBackend,
+            mock_targets(),
+            &RunOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            p_builtin.env.get("DYLD_FALLBACK_LIBRARY_PATH").map(String::as_str),
+            Some("/raw/user/lib:/usr/lib/")
+        );
     }
 
     #[test]
