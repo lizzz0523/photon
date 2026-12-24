@@ -892,6 +892,7 @@ fn community_recipes_local_validate_sync_search_apply_and_run_by_id() {
     assert!(val_txt.contains("unigine-superposition"));
     assert!(val_txt.contains("unigine-heaven"));
     assert!(val_txt.contains("celeste64"));
+    assert!(val_txt.contains("order-of-the-sinking-star"));
 
     // 2. sync from local directory
     let sync = photon_cmd(&home)
@@ -900,7 +901,7 @@ fn community_recipes_local_validate_sync_search_apply_and_run_by_id() {
         .output()
         .unwrap();
     assert!(sync.status.success(), "stderr: {}", String::from_utf8_lossy(&sync.stderr));
-    assert!(String::from_utf8_lossy(&sync.stdout).contains("3 entries"));
+    assert!(String::from_utf8_lossy(&sync.stdout).contains("4 entries"));
 
     // 3. search heaven
     let search = photon_cmd(&home)

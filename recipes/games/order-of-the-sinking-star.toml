@@ -1,0 +1,35 @@
+schema_version = 1
+
+[meta]
+id = "order-of-the-sinking-star"
+name = "Order of the Sinking Star"
+category = "game"
+steam_app_id = 499170
+tags = ["dx12", "d3dmetal", "64bit", "steam", "puzzle", "gptk3"]
+verified_os = "macOS 26.7.1"
+verified_chip = "Apple M2 Pro"
+notes = "Pure Direct3D 12 (D3D_FEATURE_LEVEL_12_0) Steam title. Requires Apple Game Porting Toolkit 3.0 imported via `photon engine import d3dmetal --id gptk-3.0 --path <gptk-dir>` and Windows Steam installed inside the shared wow64 prefix (point --game-dir at the Steam installation folder containing steam.exe). Setting D3DM_VENDOR_ID=0x8086 makes the game disable USE_LOOP_SCALARIZATION (switching shader flags 11264 -> 9216) to avoid a Frame-1 Metal GPU hang (kIOGPUCommandBufferCallbackErrorHang). Process overrides keep steamwebhelper.exe on builtin d3d11/dxgi and disable Steam Overlay (gameoverlayrenderer64.dll) on sinking_star.exe."
+
+[game]
+exe_rel = "steam.exe"
+args = ["-no-cef-sandbox", "-cef-disable-gpu", "-applaunch", "499170"]
+
+[engine]
+wine = "sikarugir-10.0_8"
+sync = "auto"
+
+[graphics]
+backend = "d3dmetal"
+version = "gptk-3.0"
+hud = true
+
+[prefix]
+arch = "wow64"
+mode = "shared"
+
+[env]
+D3DM_VENDOR_ID = "0x8086"
+
+[process_overrides.dll_overrides]
+"steamwebhelper.exe" = "d3d11,dxgi=b"
+"sinking_star.exe" = "gameoverlayrenderer64=d"

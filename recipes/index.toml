@@ -32,3 +32,14 @@ tags = ["opengl", "builtin", "64bit", "indie", "itch.io", "dotnet8"]
 wine = "sikarugir-10.0_8"
 backend = "builtin"
 arch = "win64"
+
+[[entries]]
+id = "order-of-the-sinking-star"
+name = "Order of the Sinking Star"
+category = "game"
+path = "games/order-of-the-sinking-star.toml"
+sha256 = "e6e4a59a6f890ec0c13da9f508c5290991a387c964c22ff55eae3c7b1b615d12"
+tags = ["dx12", "d3dmetal", "64bit", "steam", "puzzle", "gptk3"]
+wine = "sikarugir-10.0_8"
+backend = "d3dmetal"
+arch = "wow64"
