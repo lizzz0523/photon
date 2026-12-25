@@ -150,13 +150,13 @@ fn is_retryable_status(status: u16) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ParsedContentRange {
+struct ParsedContentRange {
     pub start: u64,
     pub end: u64,
     pub total: Option<u64>,
 }
 
-pub(crate) fn parse_content_range_header(header_val: &str) -> Option<ParsedContentRange> {
+fn parse_content_range_header(header_val: &str) -> Option<ParsedContentRange> {
     let spec = header_val.trim().strip_prefix("bytes ")?;
     let (range_part, total_str) = spec.split_once('/')?;
     let (start_s, end_s) = range_part.trim().split_once('-')?;
@@ -1096,7 +1096,7 @@ fn extract_verbose_tar_path(line: &str) -> Option<&str> {
     None
 }
 
-pub(crate) fn validate_tar_verbose_listing(listing: &str) -> Result<()> {
+fn validate_tar_verbose_listing(listing: &str) -> Result<()> {
     for raw in listing.lines() {
         let line = raw.trim_end_matches(['\r', '\n']);
         if line.trim().is_empty() {
@@ -1156,7 +1156,7 @@ pub(crate) fn validate_tar_verbose_listing(listing: &str) -> Result<()> {
 }
 
 /// Post-extract check ensuring no symlink inside `extract_dir` is absolute or escapes `extract_dir`.
-pub(crate) fn verify_extracted_symlinks_within(extract_dir: &Path) -> Result<()> {
+fn verify_extracted_symlinks_within(extract_dir: &Path) -> Result<()> {
     fn walk(root: &Path, dir: &Path) -> Result<()> {
         for entry in fs::read_dir(dir).map_err(|source| PhotonError::Io {
             path: dir.to_path_buf(),

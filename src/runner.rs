@@ -539,7 +539,7 @@ fn execute_launch_plan(plan: &LaunchPlan, signal_flag: Arc<AtomicBool>) -> Resul
     execute_launch_plan_with_shared_wait(plan, signal_flag, None)
 }
 
-pub(crate) fn execute_launch_plan_with_shared_wait(
+fn execute_launch_plan_with_shared_wait(
     plan: &LaunchPlan,
     signal_flag: Arc<AtomicBool>,
     shared_wait_override: Option<Duration>,

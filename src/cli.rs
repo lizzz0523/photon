@@ -1169,7 +1169,7 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-pub(crate) fn format_paths_json(paths: &PhotonPaths) -> String {
+fn format_paths_json(paths: &PhotonPaths) -> String {
     let mode = match &paths.mode {
         PathMode::PhotonHome(_) => "photon_home",
         PathMode::Xdg => "xdg",
