@@ -56,14 +56,6 @@ pub(crate) struct InitSummary {
     pub(crate) prefix_dir: PathBuf,
 }
 
-fn isolated_wine_env(
-    paths: &PhotonPaths,
-    prefix_dir: &Path,
-    dll_overrides: &str,
-) -> Vec<(String, String)> {
-    isolated_wine_env_for_arch(paths, prefix_dir, dll_overrides, PrefixArch::Win64)
-}
-
 fn isolated_wine_env_for_arch(
     paths: &PhotonPaths,
     prefix_dir: &Path,
@@ -92,10 +84,6 @@ fn isolated_wine_env_for_arch(
         env.push(("WINEARCH".to_string(), "win64".to_string()));
     }
     env
-}
-
-fn isolated_wine_env_remove() -> Vec<String> {
-    isolated_wine_env_remove_for_arch(PrefixArch::Win64)
 }
 
 fn isolated_wine_env_remove_for_arch(arch: PrefixArch) -> Vec<String> {
@@ -373,8 +361,13 @@ fn ensure_base_prefix(
         source,
     })?;
 
-    let envs = isolated_wine_env(paths, &staging_dir, HEADLESS_DLL_OVERRIDES);
-    let env_remove = isolated_wine_env_remove();
+    let envs = isolated_wine_env_for_arch(
+        paths,
+        &staging_dir,
+        HEADLESS_DLL_OVERRIDES,
+        PrefixArch::Win64,
+    );
+    let env_remove = isolated_wine_env_remove_for_arch(PrefixArch::Win64);
 
     let result = (|| -> Result<()> {
         run_wine_with_timeout(
@@ -398,13 +391,21 @@ fn ensure_base_prefix(
         }
 
         if headless_safe {
-            ensure_crash_dialog_disabled(overlay, &staging_dir, paths)?;
+            ensure_crash_dialog_disabled(overlay, &staging_dir, paths, PrefixArch::Win64)?;
         }
 
         #[cfg(target_os = "macos")]
-        if let Err(err) = registry::ensure_macos_cjk_font_replacements(overlay, &staging_dir, paths)
-        {
-            warn!(error = %err, "failed to configure macOS CJK font replacements in base prefix");
+        match registry::ensure_macos_cjk_font_replacements(
+            overlay,
+            &staging_dir,
+            paths,
+            PrefixArch::Win64,
+        ) {
+            Ok(_) => {}
+            Err(err @ PhotonError::UnsafePath(_)) => return Err(err),
+            Err(err) => {
+                warn!(error = %err, "failed to configure macOS CJK font replacements in base prefix");
+            }
         }
 
         kill_wineserver(&overlay.wineserver_bin, &envs, &env_remove);
@@ -999,9 +1000,8 @@ pub(crate) fn init_recipe_prefix_with_options(
 
         let init_res = (|| -> Result<()> {
             make_writable_no_follow(&staging_pfx)?;
+            registry::ensure_reg_files_not_symlinks(&staging_pfx)?;
             if let Some((_, src_meta)) = clone_resolved.as_ref() {
-                ensure_not_symlink(&staging_pfx.join("user.reg"), "cloned prefix user.reg")?;
-                ensure_not_symlink(&staging_pfx.join("system.reg"), "cloned prefix system.reg")?;
                 restore_prefix_backend_backups(&staging_pfx, src_meta.backend.as_str())?;
             }
             backend.install_to_prefix(&staging_pfx, recipe.prefix.arch)?;
@@ -1066,16 +1066,35 @@ pub(crate) fn init_recipe_prefix_with_options(
         new_meta
     };
 
+    #[cfg(target_os = "macos")]
+    match registry::ensure_macos_cjk_font_replacements(
+        &overlay,
+        &pfx_dir,
+        paths,
+        recipe.prefix.arch,
+    ) {
+        Ok(_) => {}
+        Err(err @ PhotonError::UnsafePath(_)) => return Err(err),
+        Err(err) => {
+            warn!(
+                game = %recipe.game.id,
+                error = %err,
+                "failed to configure macOS CJK font replacements in prefix"
+            );
+        }
+    }
+
     if !recipe.process_overrides.dll_overrides.is_empty()
         || !meta.managed_app_defaults.is_empty()
         || !meta.managed_global_dll_overrides.is_empty()
     {
-        ensure_not_symlink(&pfx_dir.join("user.reg"), "prefix user.reg")?;
-        ensure_not_symlink(&pfx_dir.join("system.reg"), "prefix system.reg")?;
         let sync_res = appdefaults::sync_app_defaults(
-            &overlay,
-            &pfx_dir,
-            paths,
+            appdefaults::AppDefaultsTarget {
+                overlay: &overlay,
+                prefix_dir: &pfx_dir,
+                paths,
+                arch: recipe.prefix.arch,
+            },
             &recipe.process_overrides.dll_overrides,
             &meta.managed_app_defaults,
             &backend.dll_overrides(),
@@ -1535,6 +1554,26 @@ mod tests {
         assert!(!base_prefix_is_ready(&base, true));
     }
 
+    #[test]
+    fn isolated_wine_env_respects_prefix_arch() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = PhotonPaths::resolve_from_env(Some(tmp.path()), None, None, None, None)
+            .expect("resolve paths");
+        let pfx = tmp.path().join("pfx");
+
+        let win64_env =
+            isolated_wine_env_for_arch(&paths, &pfx, HEADLESS_DLL_OVERRIDES, PrefixArch::Win64);
+        assert!(win64_env.contains(&("WINEARCH".to_string(), "win64".to_string())));
+        let win64_remove = isolated_wine_env_remove_for_arch(PrefixArch::Win64);
+        assert!(!win64_remove.contains(&"WINEARCH".to_string()));
+
+        let wow64_env =
+            isolated_wine_env_for_arch(&paths, &pfx, HEADLESS_DLL_OVERRIDES, PrefixArch::Wow64);
+        assert!(!wow64_env.iter().any(|(k, _)| k == "WINEARCH"));
+        let wow64_remove = isolated_wine_env_remove_for_arch(PrefixArch::Wow64);
+        assert!(wow64_remove.contains(&"WINEARCH".to_string()));
+    }
+
     #[cfg(all(unix, target_os = "macos"))]
     #[test]
     fn ensure_base_prefix_invokes_cjk_font_replacements_non_fatally() {
@@ -1586,6 +1625,46 @@ mod tests {
             calls.contains(r"reg add HKCU\Software\Wine\Fonts\Replacements /v "),
             "expected ensure_base_prefix to invoke CJK font replacements, calls:\n{calls}"
         );
+
+        // Symlinked user.reg or system.reg created in staging MUST fail closed with UnsafePath.
+        let ext_reg = tmp.path().join("external.reg");
+        fs::write(&ext_reg, "EXTERNAL\n").unwrap();
+        for (wine_id, link_name) in [
+            ("cjk-sym-user", "user.reg"),
+            ("cjk-sym-sys", "system.reg"),
+        ] {
+            let sym_log = tmp.path().join(format!("{wine_id}.log"));
+            let sym_wine = tmp.path().join(format!("{wine_id}.sh"));
+            fs::write(
+                &sym_wine,
+                format!(
+                    "#!/bin/sh\n\
+                     printf '%s\\n' \"$*\" >> {log}\n\
+                     if [ \"$1\" = \"wineboot\" ]; then\n\
+                       ln -s {ext} \"$WINEPREFIX/{link_name}\"\n\
+                       exit 0\n\
+                     fi\n\
+                     exit 0\n",
+                    log = sh_single_quote(&sym_log),
+                    ext = sh_single_quote(&ext_reg),
+                ),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&sym_wine).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&sym_wine, perms).unwrap();
+            let sym_overlay = OverlayRuntime {
+                wine_bin: sym_wine,
+                ..overlay.clone()
+            };
+            let err = ensure_base_prefix(&paths, &sym_overlay, wine_id, false)
+                .expect_err("ensure_base_prefix must propagate UnsafePath for symlinked reg file");
+            assert!(matches!(err, PhotonError::UnsafePath(_)), "{wine_id}: {err}");
+            assert!(!base_prefix_is_ready(&paths.base_prefixes_dir().join(wine_id), false));
+            let sym_calls = fs::read_to_string(&sym_log).unwrap();
+            assert!(!sym_calls.contains("reg add"), "{wine_id}: {sym_calls}");
+        }
+        assert_eq!(fs::read_to_string(&ext_reg).unwrap(), "EXTERNAL\n");
     }
 
     fn seed_prefix_meta(
@@ -3043,5 +3122,543 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, PhotonError::UnsafePath(_)), "{err}");
+    }
+
+    #[cfg(all(unix, target_os = "macos"))]
+    fn sh_single_quote(path: &Path) -> String {
+        format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+    }
+
+    #[cfg(all(unix, target_os = "macos"))]
+    fn seed_mock_reg_wine_engine(
+        paths: &PhotonPaths,
+        id: &str,
+        wine_log: &Path,
+        srv_log: &Path,
+        reg_exit_code: i32,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let wine_dir = paths.engines_wine_dir().join(id);
+        fs::create_dir_all(wine_dir.join("bin")).expect("mkdir bin");
+        let fake_wine = wine_dir.join("bin/wine");
+        let fake_srv = wine_dir.join("bin/wineserver");
+        fs::write(
+            &fake_wine,
+            format!(
+                "#!/bin/sh\n\
+                 printf 'WINEARCH=%s WINEPREFIX=%s %s\\n' \"${{WINEARCH-__UNSET__}}\" \"${{WINEPREFIX-__UNSET__}}\" \"$*\" >> {wine_log}\n\
+                 if [ \"$1\" = \"reg\" ]; then\n\
+                   if [ {reg_exit_code} -ne 0 ]; then\n\
+                     exit {reg_exit_code}\n\
+                   fi\n\
+                   if [ \"$2\" = \"add\" ] && [ \"$3\" = 'HKCU\\Software\\Wine\\Fonts\\Replacements' ] && [ \"$4\" = \"/v\" ] && [ \"$6\" = \"/t\" ] && [ \"$7\" = \"REG_SZ\" ] && [ \"$8\" = \"/d\" ] && [ \"${{10}}\" = \"/f\" ]; then\n\
+                     sec=$(printf '%s' \"$3\" | sed 's/^HKCU\\\\//; s/\\\\/\\\\\\\\/g')\n\
+                     printf '\\n[%s]\\n\"%s\"=\"%s\"\\n' \"$sec\" \"$5\" \"$9\" >> \"$WINEPREFIX/user.reg\"\n\
+                     exit 0\n\
+                   fi\n\
+                   exit 99\n\
+                 fi\n\
+                 exit 0\n",
+                wine_log = sh_single_quote(wine_log),
+            ),
+        )
+        .expect("write fake wine");
+        fs::write(
+            &fake_srv,
+            format!(
+                "#!/bin/sh\n\
+                 printf 'WINEARCH=%s WINEPREFIX=%s %s\\n' \"${{WINEARCH-__UNSET__}}\" \"${{WINEPREFIX-__UNSET__}}\" \"$*\" >> {srv_log}\n\
+                 exit 0\n",
+                srv_log = sh_single_quote(srv_log),
+            ),
+        )
+        .expect("write fake wineserver");
+        for s in [&fake_wine, &fake_srv] {
+            let mut perms = fs::metadata(s).expect("stat mock").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(s, perms).expect("chmod mock");
+        }
+        let wine_meta = WineEngine {
+            id: id.to_string(),
+            kind: EngineKind::Wine,
+            version: "1.0".to_string(),
+            root: ".".to_string(),
+            wine_bin: "bin/wine".to_string(),
+            wineserver_bin: "bin/wineserver".to_string(),
+            supports_msync: false,
+            supports_esync: false,
+            supports_dxmt_metal_view: false,
+            supports_wow64: true,
+            sha256: None,
+        };
+        write_toml_file(&wine_dir.join(ENGINE_MANIFEST), &wine_meta).expect("write wine manifest");
+
+        let base_dir = paths.base_prefixes_dir().join(id);
+        fs::create_dir_all(&base_dir).expect("mkdir base");
+        fs::write(base_dir.join("system.reg"), b"WINE REGISTRY Version 2\n")
+            .expect("write base system.reg");
+        fs::write(
+            base_dir.join(BASE_READY_MARKER),
+            format!("wine_id={id}\nheadless_safe=true\n"),
+        )
+        .expect("write ready marker");
+    }
+
+    #[cfg(all(unix, target_os = "macos"))]
+    #[test]
+    fn init_recipe_prefix_heals_legacy_wow64_prefix_cjk_fonts_idempotently() {
+        const TARGETS: &[&str] = &[
+            "SimSun",
+            "NSimSun",
+            "SimHei",
+            "Microsoft YaHei",
+            "Microsoft YaHei UI",
+        ];
+
+        let home = TempDir::new().expect("home");
+        let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None)
+            .expect("resolve paths");
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let wine_log = home.path().join("wine.log");
+        let srv_log = home.path().join("srv.log");
+        seed_mock_reg_wine_engine(&paths, "cjk-wow64-wine", &wine_log, &srv_log, 0);
+
+        let meta = seed_prefix_meta(
+            "legacy-wow64",
+            "cjk-wow64-wine",
+            "builtin",
+            PrefixArch::Wow64,
+            true,
+        );
+        let pfx = seed_prefix_with_meta(&paths, "legacy-wow64", &meta);
+        fs::write(
+            pfx.join("system.reg"),
+            "WINE REGISTRY Version 2\n\
+             [Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts]\n\
+             \"STHeiti (TrueType)\"=\"STXIHEI.ttf\"\n",
+        )
+        .expect("write system.reg");
+        fs::write(pfx.join("user.reg"), "WINE REGISTRY Version 2\n").expect("write user.reg");
+
+        let recipe = seed_recipe(
+            "legacy-wow64",
+            "cjk-wow64-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Wow64,
+        );
+        assert!(recipe.process_overrides.dll_overrides.is_empty());
+
+        init_recipe_prefix(&paths, &recipe).expect("first init heals legacy wow64 prefix");
+
+        let wine_calls = fs::read_to_string(&wine_log).expect("read wine log");
+        let actual_lines: Vec<&str> = wine_calls.lines().collect();
+        let expected_lines: Vec<String> = TARGETS
+            .iter()
+            .map(|t| {
+                format!(
+                    r"WINEARCH=__UNSET__ WINEPREFIX={} reg add HKCU\Software\Wine\Fonts\Replacements /v {t} /t REG_SZ /d STHeiti /f",
+                    pfx.display()
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual_lines,
+            expected_lines.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            fs::read_to_string(&srv_log)
+                .expect("read srv log")
+                .lines()
+                .collect::<Vec<_>>(),
+            vec![format!("WINEARCH=__UNSET__ WINEPREFIX={} -w", pfx.display())]
+        );
+
+        for target in TARGETS {
+            assert_eq!(
+                registry::read_reg_value(&pfx, r"Software\Wine\Fonts\Replacements", target)
+                    .expect("read reg value")
+                    .as_deref(),
+                Some("\"STHeiti\""),
+                "missing replacement for {target}"
+            );
+        }
+
+        // Second run must be truly idempotent: zero wine/wineserver calls.
+        fs::remove_file(&wine_log).expect("clear wine log");
+        fs::remove_file(&srv_log).expect("clear srv log");
+        init_recipe_prefix(&paths, &recipe).expect("second init must succeed");
+        assert!(!wine_log.exists(), "expected zero wine calls on second run");
+        assert!(
+            !srv_log.exists(),
+            "expected zero wineserver calls on second run"
+        );
+    }
+
+    #[cfg(all(unix, target_os = "macos"))]
+    #[test]
+    fn init_from_prefix_heals_cloned_cjk_fonts_without_mutating_source() {
+        const TARGETS: &[&str] = &[
+            "SimSun",
+            "NSimSun",
+            "SimHei",
+            "Microsoft YaHei",
+            "Microsoft YaHei UI",
+        ];
+
+        let home = TempDir::new().expect("home");
+        let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None)
+            .expect("resolve paths");
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let wine_log = home.path().join("clone_wine.log");
+        let srv_log = home.path().join("clone_srv.log");
+        seed_mock_reg_wine_engine(&paths, "cjk-clone-wine", &wine_log, &srv_log, 0);
+
+        let src_meta = seed_prefix_meta(
+            "steam-legacy",
+            "cjk-clone-wine",
+            "builtin",
+            PrefixArch::Wow64,
+            true,
+        );
+        let src_pfx = seed_prefix_with_meta(&paths, "steam-legacy", &src_meta);
+        fs::write(
+            src_pfx.join("system.reg"),
+            "WINE REGISTRY Version 2\n\
+             [Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts]\n\
+             \"STHeiti (TrueType)\"=\"STXIHEI.ttf\"\n",
+        )
+        .expect("write source system.reg");
+        let src_user_reg_before = "WINE REGISTRY Version 2\n\
+                                   [Software\\\\Valve\\\\Steam]\n\
+                                   \"AutoLoginUser\"=\"player\"\n";
+        fs::write(src_pfx.join("user.reg"), src_user_reg_before)
+            .expect("write source user.reg");
+        let src_manifest_before =
+            fs::read_to_string(paths.game_prefix_dir("steam-legacy").join(PREFIX_MANIFEST))
+                .expect("read source manifest");
+
+        let recipe = seed_recipe(
+            "steam-cloned",
+            "cjk-clone-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Wow64,
+        );
+        let summary = init_recipe_prefix_with_options(
+            &paths,
+            &recipe,
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "steam-legacy".to_string(),
+                    snapshot_id: None,
+                }),
+            },
+        )
+        .expect("clone from legacy prefix");
+
+        let expected_clone_calls: Vec<String> = TARGETS
+            .iter()
+            .map(|t| {
+                format!(
+                    r"WINEARCH=__UNSET__ WINEPREFIX={} reg add HKCU\Software\Wine\Fonts\Replacements /v {t} /t REG_SZ /d STHeiti /f",
+                    summary.prefix_dir.display()
+                )
+            })
+            .collect();
+        let clone_wine_calls = fs::read_to_string(&wine_log).expect("read clone wine log");
+        assert_eq!(
+            clone_wine_calls.lines().collect::<Vec<_>>(),
+            expected_clone_calls
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+        assert!(!clone_wine_calls.contains(&src_pfx.display().to_string()));
+        assert_eq!(
+            fs::read_to_string(&srv_log)
+                .expect("read clone srv log")
+                .lines()
+                .collect::<Vec<_>>(),
+            vec![format!(
+                "WINEARCH=__UNSET__ WINEPREFIX={} -w",
+                summary.prefix_dir.display()
+            )]
+        );
+
+        for target in TARGETS {
+            assert_eq!(
+                registry::read_reg_value(
+                    &summary.prefix_dir,
+                    r"Software\Wine\Fonts\Replacements",
+                    target,
+                )
+                .expect("read target reg value")
+                .as_deref(),
+                Some("\"STHeiti\""),
+                "cloned target missing replacement for {target}"
+            );
+            assert_eq!(
+                registry::read_reg_value(&src_pfx, r"Software\Wine\Fonts\Replacements", target)
+                    .expect("read source reg value"),
+                None,
+                "source prefix must not be mutated for {target}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(src_pfx.join("user.reg")).expect("read source user.reg"),
+            src_user_reg_before
+        );
+        assert_eq!(
+            fs::read_to_string(paths.game_prefix_dir("steam-legacy").join(PREFIX_MANIFEST))
+                .expect("read source manifest after"),
+            src_manifest_before
+        );
+
+        // Sub-case: `--from-prefix <game>:<snapshot>` healing without mutating snapshot.
+        let snap = crate::prefix::snapshot::create_snapshot(
+            &paths,
+            "steam-legacy",
+            Some("legacy-snap"),
+            Some("missing CJK fonts"),
+        )
+        .expect("create legacy snapshot");
+        let snap_pfx = paths.game_snapshot_dir("steam-legacy", &snap.id).join("pfx");
+        fs::remove_file(&wine_log).expect("clear wine log");
+        fs::remove_file(&srv_log).expect("clear srv log");
+
+        let snap_recipe = seed_recipe(
+            "steam-snap-cloned",
+            "cjk-clone-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Wow64,
+        );
+        let snap_summary = init_recipe_prefix_with_options(
+            &paths,
+            &snap_recipe,
+            InitOptions {
+                skip_deps: true,
+                recreate: false,
+                from_prefix: Some(PrefixCloneSource {
+                    game_id: "steam-legacy".to_string(),
+                    snapshot_id: Some(snap.id.clone()),
+                }),
+            },
+        )
+        .expect("clone from legacy snapshot");
+
+        let expected_snap_calls: Vec<String> = TARGETS
+            .iter()
+            .map(|t| {
+                format!(
+                    r"WINEARCH=__UNSET__ WINEPREFIX={} reg add HKCU\Software\Wine\Fonts\Replacements /v {t} /t REG_SZ /d STHeiti /f",
+                    snap_summary.prefix_dir.display()
+                )
+            })
+            .collect();
+        let snap_wine_calls = fs::read_to_string(&wine_log).expect("read snap wine log");
+        assert_eq!(
+            snap_wine_calls.lines().collect::<Vec<_>>(),
+            expected_snap_calls
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+        assert!(!snap_wine_calls.contains(&snap_pfx.display().to_string()));
+        assert_eq!(
+            fs::read_to_string(&srv_log)
+                .expect("read snap srv log")
+                .lines()
+                .collect::<Vec<_>>(),
+            vec![format!(
+                "WINEARCH=__UNSET__ WINEPREFIX={} -w",
+                snap_summary.prefix_dir.display()
+            )]
+        );
+        for target in TARGETS {
+            assert_eq!(
+                registry::read_reg_value(
+                    &snap_summary.prefix_dir,
+                    r"Software\Wine\Fonts\Replacements",
+                    target,
+                )
+                .expect("read snap target reg value")
+                .as_deref(),
+                Some("\"STHeiti\"")
+            );
+            assert_eq!(
+                registry::read_reg_value(&snap_pfx, r"Software\Wine\Fonts\Replacements", target)
+                    .expect("read snapshot source reg value"),
+                None
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(snap_pfx.join("user.reg")).expect("read snapshot user.reg"),
+            src_user_reg_before
+        );
+    }
+
+    #[cfg(all(unix, target_os = "macos"))]
+    #[test]
+    fn init_recipe_prefix_cjk_fonts_fails_closed_on_symlinks_and_is_non_fatal_on_reg_failure() {
+        let home = TempDir::new().expect("home");
+        let paths = PhotonPaths::resolve_from_env(Some(home.path()), None, None, None, None)
+            .expect("resolve paths");
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let wine_log = home.path().join("sec_wine.log");
+        let srv_log = home.path().join("sec_srv.log");
+        seed_mock_reg_wine_engine(&paths, "cjk-sec-wine", &wine_log, &srv_log, 0);
+
+        let external = TempDir::new().expect("external");
+        let ext_user = external.path().join("user.reg");
+        let ext_sys = external.path().join("system.reg");
+        fs::write(&ext_user, "EXTERNAL-USER-REG\n").expect("write ext user.reg");
+        fs::write(
+            &ext_sys,
+            "WINE REGISTRY Version 2\n\
+             [Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts]\n\
+             \"STHeiti (TrueType)\"=\"STXIHEI.ttf\"\n",
+        )
+        .expect("write ext system.reg");
+
+        // 1. Symlinked user.reg -> Err(UnsafePath), 0 reg calls, external untouched.
+        let sym_user_meta = seed_prefix_meta(
+            "sym-user",
+            "cjk-sec-wine",
+            "builtin",
+            PrefixArch::Win64,
+            true,
+        );
+        let sym_user_pfx = seed_prefix_with_meta(&paths, "sym-user", &sym_user_meta);
+        fs::write(
+            sym_user_pfx.join("system.reg"),
+            "WINE REGISTRY Version 2\n\
+             [Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts]\n\
+             \"STHeiti (TrueType)\"=\"STXIHEI.ttf\"\n",
+        )
+        .expect("write system.reg");
+        std::os::unix::fs::symlink(&ext_user, sym_user_pfx.join("user.reg"))
+            .expect("symlink user.reg");
+        let sym_user_recipe = seed_recipe(
+            "sym-user",
+            "cjk-sec-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Win64,
+        );
+        assert!(sym_user_recipe.process_overrides.dll_overrides.is_empty());
+        let err = init_recipe_prefix(&paths, &sym_user_recipe)
+            .expect_err("symlinked user.reg must fail closed");
+        assert!(matches!(err, PhotonError::UnsafePath(_)), "err: {err}");
+        assert!(!wine_log.exists());
+        assert!(!srv_log.exists());
+        assert_eq!(
+            fs::read_to_string(&ext_user).expect("read ext user.reg"),
+            "EXTERNAL-USER-REG\n"
+        );
+
+        // 2. Symlinked system.reg -> Err(UnsafePath), 0 reg/srv calls.
+        let sym_sys_meta = seed_prefix_meta(
+            "sym-sys",
+            "cjk-sec-wine",
+            "builtin",
+            PrefixArch::Win64,
+            true,
+        );
+        let sym_sys_pfx = seed_prefix_with_meta(&paths, "sym-sys", &sym_sys_meta);
+        fs::write(sym_sys_pfx.join("user.reg"), "WINE REGISTRY Version 2\n")
+            .expect("write user.reg");
+        std::os::unix::fs::symlink(&ext_sys, sym_sys_pfx.join("system.reg"))
+            .expect("symlink system.reg");
+        let sym_sys_recipe = seed_recipe(
+            "sym-sys",
+            "cjk-sec-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Win64,
+        );
+        assert!(sym_sys_recipe.process_overrides.dll_overrides.is_empty());
+        let err = init_recipe_prefix(&paths, &sym_sys_recipe)
+            .expect_err("symlinked system.reg must fail closed");
+        assert!(matches!(err, PhotonError::UnsafePath(_)), "err: {err}");
+        assert!(!wine_log.exists());
+        assert!(!srv_log.exists());
+
+        // 3. Dangling symlinks for user.reg and system.reg -> Err(UnsafePath), 0 reg/srv calls.
+        let missing_reg = external.path().join("does-not-exist.reg");
+        for (game_id, link_name) in [
+            ("dangling-user", "user.reg"),
+            ("dangling-sys", "system.reg"),
+        ] {
+            let meta = seed_prefix_meta(
+                game_id,
+                "cjk-sec-wine",
+                "builtin",
+                PrefixArch::Win64,
+                true,
+            );
+            let pfx = seed_prefix_with_meta(&paths, game_id, &meta);
+            std::os::unix::fs::symlink(&missing_reg, pfx.join(link_name))
+                .expect("create dangling symlink");
+            let recipe = seed_recipe(
+                game_id,
+                "cjk-sec-wine",
+                GraphicsBackendKind::Builtin,
+                None,
+                PrefixArch::Win64,
+            );
+            assert!(recipe.process_overrides.dll_overrides.is_empty());
+            let err = init_recipe_prefix(&paths, &recipe)
+                .expect_err("dangling reg symlink must fail closed");
+            assert!(matches!(err, PhotonError::UnsafePath(_)), "{game_id}: {err}");
+            assert!(!wine_log.exists(), "{game_id}: must not invoke wine");
+            assert!(!srv_log.exists(), "{game_id}: must not invoke wineserver");
+        }
+
+        // 4. Transient `wine reg` failure (exit 1) remains non-fatal while still invoking `reg add`.
+        let fail_log = home.path().join("fail_wine.log");
+        let fail_srv_log = home.path().join("fail_srv.log");
+        seed_mock_reg_wine_engine(&paths, "cjk-fail-wine", &fail_log, &fail_srv_log, 1);
+        let fail_meta = seed_prefix_meta(
+            "reg-fail",
+            "cjk-fail-wine",
+            "builtin",
+            PrefixArch::Win64,
+            true,
+        );
+        let fail_pfx = seed_prefix_with_meta(&paths, "reg-fail", &fail_meta);
+        fs::write(
+            fail_pfx.join("system.reg"),
+            "WINE REGISTRY Version 2\n\
+             [Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts]\n\
+             \"STHeiti (TrueType)\"=\"STXIHEI.ttf\"\n",
+        )
+        .expect("write system.reg");
+        fs::write(fail_pfx.join("user.reg"), "WINE REGISTRY Version 2\n").expect("write user.reg");
+        let fail_recipe = seed_recipe(
+            "reg-fail",
+            "cjk-fail-wine",
+            GraphicsBackendKind::Builtin,
+            None,
+            PrefixArch::Win64,
+        );
+        init_recipe_prefix(&paths, &fail_recipe)
+            .expect("transient wine reg failure must remain non-fatal");
+        let calls = fs::read_to_string(&fail_log).expect("read fail wine log");
+        let expected_fail_call = format!(
+            r"WINEARCH=win64 WINEPREFIX={} reg add HKCU\Software\Wine\Fonts\Replacements /v SimSun /t REG_SZ /d STHeiti /f",
+            fail_pfx.display()
+        );
+        assert!(
+            calls.contains(&expected_fail_call),
+            "expected reg add call even on non-fatal failure, log:\n{calls}"
+        );
     }
 }

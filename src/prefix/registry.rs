@@ -8,8 +8,10 @@ use crate::engine::overlay::OverlayRuntime;
 use crate::error::{PhotonError, Result};
 use crate::paths::PhotonPaths;
 use crate::prefix::{
-    HEADLESS_DLL_OVERRIDES, isolated_wine_env, isolated_wine_env_remove, run_wine_with_timeout,
+    HEADLESS_DLL_OVERRIDES, isolated_wine_env_for_arch, isolated_wine_env_remove_for_arch,
+    run_wine_with_timeout,
 };
+use crate::recipe::PrefixArch;
 
 fn decode_reg_bytes(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
@@ -36,6 +38,7 @@ fn section_matches(header: &str, target_section: &str) -> bool {
     normalize_reg_path(inner) == normalize_reg_path(target_section)
 }
 
+#[cfg(any(target_os = "macos", test))]
 const MACOS_CJK_FONT_CANDIDATES: &[&str] = &[
     "STHeiti",
     "STSong",
@@ -44,6 +47,7 @@ const MACOS_CJK_FONT_CANDIDATES: &[&str] = &[
     "Arial Unicode MS",
 ];
 
+#[cfg(any(target_os = "macos", test))]
 const CJK_REPLACEMENT_TARGETS: &[&str] = &[
     "SimSun",
     "NSimSun",
@@ -52,7 +56,9 @@ const CJK_REPLACEMENT_TARGETS: &[&str] = &[
     "Microsoft YaHei UI",
 ];
 
+#[cfg(any(target_os = "macos", test))]
 const SYSTEM_FONTS_SECTION: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Fonts";
+#[cfg(any(target_os = "macos", test))]
 const WINE_FONT_REPLACEMENTS_SECTION: &str = r"Software\Wine\Fonts\Replacements";
 
 fn read_reg_file_value(
@@ -106,19 +112,15 @@ pub(super) fn read_reg_value(
     read_reg_file_value(&prefix_dir.join("user.reg"), section, value_name)
 }
 
-fn ensure_user_reg_not_symlink(prefix_dir: &Path) -> Result<()> {
-    let reg_path = prefix_dir.join("user.reg");
-    if fs::symlink_metadata(&reg_path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(PhotonError::UnsafePath(format!(
-            "refusing to write through symlinked user.reg: {}",
-            reg_path.display()
-        )));
-    }
+pub(super) fn ensure_reg_files_not_symlinks(prefix_dir: &Path) -> Result<()> {
+    super::ensure_not_symlink(&prefix_dir.join("user.reg"), "prefix user.reg")?;
+    super::ensure_not_symlink(&prefix_dir.join("system.reg"), "prefix system.reg")?;
     Ok(())
 }
 
 /// Detect the first available macOS CJK font registered in `<prefix_dir>/system.reg`.
 /// Ignores `@`-prefixed vertical font keys and prefers ASCII CoreText family names.
+#[cfg(any(target_os = "macos", test))]
 fn detect_macos_cjk_font(prefix_dir: &Path) -> Result<Option<&'static str>> {
     const TT_SUFFIX: &[u8] = b" (truetype)";
     let reg_path = prefix_dir.join("system.reg");
@@ -175,6 +177,7 @@ fn detect_macos_cjk_font(prefix_dir: &Path) -> Result<Option<&'static str>> {
     Ok(None)
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn has_non_empty_reg_value(prefix_dir: &Path, section: &str, value_name: &str) -> Result<bool> {
     let existing = read_reg_value(prefix_dir, section, value_name)?;
     Ok(existing
@@ -187,12 +190,14 @@ fn has_non_empty_reg_value(prefix_dir: &Path, section: &str, value_name: &str) -
 /// fonts to an available macOS CJK font from `system.reg`.
 /// Respects any existing non-empty user override and makes zero `wine reg` calls when all
 /// targets are already configured or no candidate font is present.
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn ensure_macos_cjk_font_replacements(
     overlay: &OverlayRuntime,
     prefix_dir: &Path,
     paths: &PhotonPaths,
+    arch: PrefixArch,
 ) -> Result<Option<&'static str>> {
-    ensure_user_reg_not_symlink(prefix_dir)?;
+    ensure_reg_files_not_symlinks(prefix_dir)?;
 
     let Some(font) = detect_macos_cjk_font(prefix_dir)? else {
         return Ok(None);
@@ -209,8 +214,8 @@ pub(super) fn ensure_macos_cjk_font_replacements(
         return Ok(Some(font));
     }
 
-    let envs = isolated_wine_env(paths, prefix_dir, HEADLESS_DLL_OVERRIDES);
-    let env_remove = isolated_wine_env_remove();
+    let envs = isolated_wine_env_for_arch(paths, prefix_dir, HEADLESS_DLL_OVERRIDES, arch);
+    let env_remove = isolated_wine_env_remove_for_arch(arch);
     for &target in &missing {
         run_wine_with_timeout(
             &overlay.wine_bin,
@@ -270,14 +275,15 @@ pub(super) fn ensure_crash_dialog_disabled(
     overlay: &OverlayRuntime,
     prefix_dir: &Path,
     paths: &PhotonPaths,
+    arch: PrefixArch,
 ) -> Result<()> {
-    ensure_user_reg_not_symlink(prefix_dir)?;
+    ensure_reg_files_not_symlinks(prefix_dir)?;
     if user_reg_has_crash_dialog_disabled(prefix_dir)? {
         return Ok(());
     }
 
-    let envs = isolated_wine_env(paths, prefix_dir, HEADLESS_DLL_OVERRIDES);
-    let env_remove = isolated_wine_env_remove();
+    let envs = isolated_wine_env_for_arch(paths, prefix_dir, HEADLESS_DLL_OVERRIDES, arch);
+    let env_remove = isolated_wine_env_remove_for_arch(arch);
     run_wine_with_timeout(
         &overlay.wine_bin,
         &[
@@ -496,7 +502,7 @@ mod tests {
             &fake_wine,
             format!(
                 "#!/bin/sh\n\
-                 printf '%s\\n' \"$*\" >> {wine_log}\n\
+                 printf 'WINEARCH=%s %s\\n' \"${{WINEARCH-__UNSET__}}\" \"$*\" >> {wine_log}\n\
                  if [ \"$1\" = \"reg\" ] && [ \"$2\" = \"add\" ] && [ \"$3\" = 'HKCU\\Software\\Wine\\Fonts\\Replacements' ] && [ \"$4\" = \"/v\" ] && [ \"$6\" = \"/t\" ] && [ \"$7\" = \"REG_SZ\" ] && [ \"$8\" = \"/d\" ] && [ \"${{10}}\" = \"/f\" ]; then\n\
                    sec=$(printf '%s' \"$3\" | sed 's/^HKCU\\\\//; s/\\\\/\\\\\\\\/g')\n\
                    printf '\\n[%s]\\n\"%s\"=\"%s\"\\n' \"$sec\" \"$5\" \"$9\" >> \"$WINEPREFIX/user.reg\"\n\
@@ -510,7 +516,7 @@ mod tests {
         fs::write(
             &fake_srv,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {srv_log}\nexit 0\n",
+                "#!/bin/sh\nprintf 'WINEARCH=%s %s\\n' \"${{WINEARCH-__UNSET__}}\" \"$*\" >> {srv_log}\nexit 0\n",
                 srv_log = sh_single_quote(srv_log),
             ),
         )
@@ -571,20 +577,25 @@ mod tests {
         let srv_log = tmp.path().join("srv_calls.log");
         let overlay = write_strict_reg_mocks(tmp.path(), &calls_log, &srv_log);
 
-        let first = ensure_macos_cjk_font_replacements(&overlay, &pfx, &paths).unwrap();
+        let first =
+            ensure_macos_cjk_font_replacements(&overlay, &pfx, &paths, PrefixArch::Win64).unwrap();
         assert_eq!(first, Some("STHeiti"));
         let calls = fs::read_to_string(&calls_log).unwrap();
         let expected_targets = ["NSimSun", "SimHei", "Microsoft YaHei", "Microsoft YaHei UI"];
         let expected_lines: Vec<String> = expected_targets
             .iter()
-            .map(|t| format!(r"reg add HKCU\Software\Wine\Fonts\Replacements /v {t} /t REG_SZ /d STHeiti /f"))
+            .map(|t| {
+                format!(
+                    r"WINEARCH=win64 reg add HKCU\Software\Wine\Fonts\Replacements /v {t} /t REG_SZ /d STHeiti /f"
+                )
+            })
             .collect();
         let actual_lines: Vec<&str> = calls.lines().collect();
         assert_eq!(actual_lines, expected_lines.iter().map(String::as_str).collect::<Vec<_>>());
         assert_eq!(
             fs::read_to_string(&srv_log).unwrap().lines().collect::<Vec<_>>(),
-            vec!["-w"],
-            "wineserver -w must be called exactly once"
+            vec!["WINEARCH=win64 -w"],
+            "wineserver -w must be called exactly once with WINEARCH=win64"
         );
         assert_eq!(
             read_reg_value(&pfx, WINE_FONT_REPLACEMENTS_SECTION, "SimSun")
@@ -603,7 +614,8 @@ mod tests {
         }
 
         // Second run: makes 0 additional wine calls and 0 additional wineserver calls
-        let second = ensure_macos_cjk_font_replacements(&overlay, &pfx, &paths).unwrap();
+        let second =
+            ensure_macos_cjk_font_replacements(&overlay, &pfx, &paths, PrefixArch::Win64).unwrap();
         assert_eq!(second, Some("STHeiti"));
         assert_eq!(fs::read_to_string(&calls_log).unwrap().lines().count(), 4);
         assert_eq!(fs::read_to_string(&srv_log).unwrap().lines().count(), 1);
@@ -629,7 +641,7 @@ mod tests {
         let srv_log = tmp.path().join("srv_calls.log");
         let overlay = write_strict_reg_mocks(tmp.path(), &calls_log, &srv_log);
 
-        // 1a. Symlinked system.reg -> Ok(None), 0 wine calls, 0 wineserver calls
+        // 1a. Symlinked system.reg -> Err(UnsafePath), 0 wine calls, 0 wineserver calls
         let ext = TempDir::new().unwrap();
         let ext_sys = ext.path().join("system.reg");
         let ext_usr = ext.path().join("user.reg");
@@ -642,10 +654,14 @@ mod tests {
         let sym_sys_pfx = tmp.path().join("sym-sys-pfx");
         fs::create_dir_all(&sym_sys_pfx).unwrap();
         std::os::unix::fs::symlink(&ext_sys, sym_sys_pfx.join("system.reg")).unwrap();
-        assert_eq!(
-            ensure_macos_cjk_font_replacements(&overlay, &sym_sys_pfx, &paths).unwrap(),
-            None
-        );
+        let err = ensure_macos_cjk_font_replacements(
+            &overlay,
+            &sym_sys_pfx,
+            &paths,
+            PrefixArch::Win64,
+        )
+        .expect_err("symlinked system.reg must be rejected");
+        assert!(matches!(err, PhotonError::UnsafePath(_)), "err: {err}");
         assert!(!calls_log.exists());
         assert!(!srv_log.exists());
 
@@ -658,12 +674,47 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink(&ext_usr, sym_usr_pfx.join("user.reg")).unwrap();
-        let err = ensure_macos_cjk_font_replacements(&overlay, &sym_usr_pfx, &paths)
-            .expect_err("symlinked user.reg must be rejected");
+        let err = ensure_macos_cjk_font_replacements(
+            &overlay,
+            &sym_usr_pfx,
+            &paths,
+            PrefixArch::Win64,
+        )
+        .expect_err("symlinked user.reg must be rejected");
         assert!(matches!(err, PhotonError::UnsafePath(_)), "err: {err}");
         assert!(!calls_log.exists());
         assert!(!srv_log.exists());
         assert_eq!(fs::read_to_string(&ext_usr).unwrap(), "DO-NOT-TOUCH\n");
+
+        // 1c. Dangling symlinks for user.reg and system.reg -> Err(UnsafePath), 0 wine/srv calls
+        let missing_target = ext.path().join("does-not-exist.reg");
+        let dangling_usr_pfx = tmp.path().join("dangling-usr-pfx");
+        fs::create_dir_all(&dangling_usr_pfx).unwrap();
+        std::os::unix::fs::symlink(&missing_target, dangling_usr_pfx.join("user.reg")).unwrap();
+        let err = ensure_macos_cjk_font_replacements(
+            &overlay,
+            &dangling_usr_pfx,
+            &paths,
+            PrefixArch::Win64,
+        )
+        .expect_err("dangling user.reg symlink must be rejected");
+        assert!(matches!(err, PhotonError::UnsafePath(_)), "err: {err}");
+        assert!(!calls_log.exists());
+        assert!(!srv_log.exists());
+
+        let dangling_sys_pfx = tmp.path().join("dangling-sys-pfx");
+        fs::create_dir_all(&dangling_sys_pfx).unwrap();
+        std::os::unix::fs::symlink(&missing_target, dangling_sys_pfx.join("system.reg")).unwrap();
+        let err = ensure_macos_cjk_font_replacements(
+            &overlay,
+            &dangling_sys_pfx,
+            &paths,
+            PrefixArch::Win64,
+        )
+        .expect_err("dangling system.reg symlink must be rejected");
+        assert!(matches!(err, PhotonError::UnsafePath(_)), "err: {err}");
+        assert!(!calls_log.exists());
+        assert!(!srv_log.exists());
 
         // 2. system.reg with no CJK candidate returns Ok(None) and makes 0 wine/srv calls
         let empty_pfx = tmp.path().join("empty-pfx");
@@ -674,13 +725,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            ensure_macos_cjk_font_replacements(&overlay, &empty_pfx, &paths).unwrap(),
+            ensure_macos_cjk_font_replacements(&overlay, &empty_pfx, &paths, PrefixArch::Win64)
+                .unwrap(),
             None
         );
         assert!(!calls_log.exists());
         assert!(!srv_log.exists());
 
-        // 3. Fresh prefix with NO user.reg writes all 5 exact entries + 1 wineserver -w; second run is 0 calls
+        // 3. Fresh wow64 prefix with NO user.reg writes all 5 exact entries with WINEARCH unset + 1 wineserver -w; second run is 0 calls
         let fresh_pfx = tmp.path().join("fresh-pfx");
         fs::create_dir_all(&fresh_pfx).unwrap();
         fs::write(
@@ -689,12 +741,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            ensure_macos_cjk_font_replacements(&overlay, &fresh_pfx, &paths).unwrap(),
+            ensure_macos_cjk_font_replacements(&overlay, &fresh_pfx, &paths, PrefixArch::Wow64)
+                .unwrap(),
             Some("STHeiti")
         );
         let expected_fresh: Vec<String> = CJK_REPLACEMENT_TARGETS
             .iter()
-            .map(|t| format!(r"reg add HKCU\Software\Wine\Fonts\Replacements /v {t} /t REG_SZ /d STHeiti /f"))
+            .map(|t| {
+                format!(
+                    r"WINEARCH=__UNSET__ reg add HKCU\Software\Wine\Fonts\Replacements /v {t} /t REG_SZ /d STHeiti /f"
+                )
+            })
             .collect();
         assert_eq!(
             fs::read_to_string(&calls_log).unwrap().lines().collect::<Vec<_>>(),
@@ -702,7 +759,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(&srv_log).unwrap().lines().collect::<Vec<_>>(),
-            vec!["-w"]
+            vec!["WINEARCH=__UNSET__ -w"]
         );
         for target in CJK_REPLACEMENT_TARGETS {
             assert_eq!(
@@ -713,7 +770,8 @@ mod tests {
             );
         }
         assert_eq!(
-            ensure_macos_cjk_font_replacements(&overlay, &fresh_pfx, &paths).unwrap(),
+            ensure_macos_cjk_font_replacements(&overlay, &fresh_pfx, &paths, PrefixArch::Wow64)
+                .unwrap(),
             Some("STHeiti")
         );
         assert_eq!(fs::read_to_string(&calls_log).unwrap().lines().count(), 5);
@@ -727,7 +785,7 @@ mod tests {
         fs::write(
             &noop_srv,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit 0\n",
+                "#!/bin/sh\nprintf 'WINEARCH=%s %s\\n' \"${{WINEARCH-__UNSET__}}\" \"$*\" >> {}\nexit 0\n",
                 sh_single_quote(&noop_srv_log)
             ),
         )
@@ -750,15 +808,20 @@ mod tests {
             wine_bin: noop_wine,
             wineserver_bin: noop_srv,
         };
-        let err = ensure_macos_cjk_font_replacements(&noop_overlay, &unapplied_pfx, &paths)
-            .expect_err("silent no-op wine must fail verification");
+        let err = ensure_macos_cjk_font_replacements(
+            &noop_overlay,
+            &unapplied_pfx,
+            &paths,
+            PrefixArch::Win64,
+        )
+        .expect_err("silent no-op wine must fail verification");
         assert!(
             matches!(err, PhotonError::CommandFailed { ref cmd, .. } if cmd == "ensure_macos_cjk_font_replacements"),
             "unexpected error: {err}"
         );
         assert_eq!(
             fs::read_to_string(&noop_srv_log).unwrap().lines().collect::<Vec<_>>(),
-            vec!["-w"]
+            vec!["WINEARCH=win64 -w"]
         );
     }
 }
