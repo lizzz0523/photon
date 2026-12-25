@@ -6,7 +6,7 @@ use crate::error::Result;
 use crate::paths::PhotonPaths;
 use crate::recipe::PrefixArch;
 
-pub struct BuiltinBackend;
+pub(crate) struct BuiltinBackend;
 
 impl GraphicsBackend for BuiltinBackend {
     fn id(&self) -> &str {

@@ -19,40 +19,40 @@ use crate::prefix::{init_recipe_prefix, kill_wineserver, wait_wineserver_with_ti
 use crate::recipe::{PrefixArch, PrefixMode, Recipe, SyncMode, merge_dll_overrides};
 
 #[derive(Debug, Clone, Default)]
-pub struct RunOptions {
-    pub hud: Option<bool>,
-    pub debug: Option<String>,
-    pub dry_run: bool,
-    pub timeout_secs: Option<u64>,
-    pub override_exe: Option<String>,
-    pub extra_args: Vec<String>,
+pub(crate) struct RunOptions {
+    pub(crate) hud: Option<bool>,
+    pub(crate) debug: Option<String>,
+    pub(crate) dry_run: bool,
+    pub(crate) timeout_secs: Option<u64>,
+    pub(crate) override_exe: Option<String>,
+    pub(crate) extra_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaunchTargets {
-    pub wine_bin: PathBuf,
-    pub wineserver_bin: PathBuf,
-    pub prefix_dir: PathBuf,
+struct LaunchTargets {
+    wine_bin: PathBuf,
+    wineserver_bin: PathBuf,
+    prefix_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaunchPlan {
-    pub wine_bin: PathBuf,
-    pub wineserver_bin: PathBuf,
-    pub exe: String,
-    pub args: Vec<String>,
-    pub workdir: Option<PathBuf>,
-    pub prefix_dir: PathBuf,
-    pub log_file: PathBuf,
-    pub env: BTreeMap<String, String>,
-    pub env_remove: Vec<String>,
-    pub prefix_mode: PrefixMode,
-    pub timeout: Option<Duration>,
-    pub stream_stderr: bool,
+struct LaunchPlan {
+    wine_bin: PathBuf,
+    wineserver_bin: PathBuf,
+    exe: String,
+    args: Vec<String>,
+    workdir: Option<PathBuf>,
+    prefix_dir: PathBuf,
+    log_file: PathBuf,
+    env: BTreeMap<String, String>,
+    env_remove: Vec<String>,
+    prefix_mode: PrefixMode,
+    timeout: Option<Duration>,
+    stream_stderr: bool,
 }
 
 impl LaunchPlan {
-    pub fn render_dry_run(&self) -> String {
+    fn render_dry_run(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!("wine_bin:      {}\n", self.wine_bin.display()));
         out.push_str(&format!("wineserver:    {}\n", self.wineserver_bin.display()));
@@ -92,15 +92,15 @@ impl LaunchPlan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunResult {
-    pub exit_code: i32,
-    pub timed_out: bool,
-    pub interrupted: bool,
-    pub log_file: PathBuf,
-    pub dry_run: bool,
+pub(crate) struct RunResult {
+    pub(crate) exit_code: i32,
+    pub(crate) timed_out: bool,
+    pub(crate) interrupted: bool,
+    pub(crate) log_file: PathBuf,
+    pub(crate) dry_run: bool,
 }
 
-pub fn install_signal_handler() -> Arc<AtomicBool> {
+pub(crate) fn install_signal_handler() -> Arc<AtomicBool> {
     static FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
     FLAG.get_or_init(|| {
         let flag = Arc::new(AtomicBool::new(false));
@@ -115,11 +115,11 @@ pub fn install_signal_handler() -> Arc<AtomicBool> {
     .clone()
 }
 
-pub fn exe_basename(exe: &str) -> &str {
+fn exe_basename(exe: &str) -> &str {
     exe.rsplit(['/', '\\']).next().unwrap_or(exe)
 }
 
-pub fn resolve_process_override_args(recipe: &Recipe, target_exe: &str) -> Vec<String> {
+fn resolve_process_override_args(recipe: &Recipe, target_exe: &str) -> Vec<String> {
     let target = exe_basename(target_exe);
     for (exe, args) in &recipe.process_overrides.args {
         if exe.eq_ignore_ascii_case(target) {
@@ -129,7 +129,7 @@ pub fn resolve_process_override_args(recipe: &Recipe, target_exe: &str) -> Vec<S
     Vec::new()
 }
 
-pub fn resolve_winedebug(spec: &str) -> Result<String> {
+fn resolve_winedebug(spec: &str) -> Result<String> {
     let trimmed = spec.trim();
     match trimmed {
         "dll" => Ok("+loaddll,err+module".to_string()),
@@ -152,7 +152,7 @@ pub fn resolve_winedebug(spec: &str) -> Result<String> {
 }
 
 /// Translate a Windows or POSIX `workdir` path into a host path inside `prefix_dir`.
-pub fn resolve_workdir(
+fn resolve_workdir(
     recipe: &Recipe,
     target_exe: &str,
     prefix_dir: &Path,
@@ -252,7 +252,7 @@ fn unique_log_file(logs_dir: &Path, game_id: &str) -> PathBuf {
     logs_dir.join(format!("{game_id}-{unix_ms}-{pid}-{seq}.log"))
 }
 
-pub fn build_launch_plan(
+fn build_launch_plan(
     paths: &PhotonPaths,
     recipe: &Recipe,
     wine: &WineEngine,
@@ -703,7 +703,7 @@ fn execute_launch_plan_with_shared_wait(
     })
 }
 
-pub fn run_recipe(paths: &PhotonPaths, recipe: &Recipe, opts: RunOptions) -> Result<RunResult> {
+pub(crate) fn run_recipe(paths: &PhotonPaths, recipe: &Recipe, opts: RunOptions) -> Result<RunResult> {
     recipe.validate()?;
 
     let wine = load_wine_engine(paths, &recipe.engine.wine)?;

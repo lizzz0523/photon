@@ -1,6 +1,6 @@
-pub mod builtin;
-pub mod d3dmetal;
-pub mod dxmt;
+pub(crate) mod builtin;
+pub(crate) mod d3dmetal;
+pub(crate) mod dxmt;
 
 use std::path::Path;
 
@@ -9,7 +9,7 @@ use crate::error::{PhotonError, Result};
 use crate::paths::PhotonPaths;
 use crate::recipe::{GraphicsBackendKind, PrefixArch, Recipe};
 
-pub trait GraphicsBackend {
+pub(crate) trait GraphicsBackend {
     fn id(&self) -> &str;
     fn cache_key(&self) -> String;
     fn stamp(&self) -> Result<String>;
@@ -20,7 +20,7 @@ pub trait GraphicsBackend {
     fn env_vars(&self, paths: &PhotonPaths, hud: bool) -> Vec<(String, String)>;
 }
 
-pub fn resolve_backend(paths: &PhotonPaths, recipe: &Recipe) -> Result<Box<dyn GraphicsBackend>> {
+pub(crate) fn resolve_backend(paths: &PhotonPaths, recipe: &Recipe) -> Result<Box<dyn GraphicsBackend>> {
     match recipe.graphics.backend {
         GraphicsBackendKind::Builtin => Ok(Box::new(builtin::BuiltinBackend)),
         GraphicsBackendKind::Dxmt => {

@@ -1,6 +1,6 @@
-pub mod catalog;
-pub mod download;
-pub mod overlay;
+pub(crate) mod catalog;
+pub(crate) mod download;
+pub(crate) mod overlay;
 
 use std::collections::HashSet;
 use std::fs;
@@ -15,9 +15,9 @@ use crate::error::{PhotonError, Result};
 use crate::paths::{PhotonPaths, absolutize_if_relative};
 use crate::recipe::validate_id;
 
-pub const ENGINE_MANIFEST: &str = "engine.toml";
+pub(crate) const ENGINE_MANIFEST: &str = "engine.toml";
 
-pub const KNOWN_D3DMETAL_DLLS: [&str; 7] = [
+const KNOWN_D3DMETAL_DLLS: [&str; 7] = [
     "d3d12.dll",
     "d3d11.dll",
     "d3d10.dll",
@@ -27,7 +27,7 @@ pub const KNOWN_D3DMETAL_DLLS: [&str; 7] = [
     "atidxx64.dll",
 ];
 
-pub const DXMT_REQUIRED_MACDRV_SYMBOLS: [&str; 4] = [
+pub(crate) const DXMT_REQUIRED_MACDRV_SYMBOLS: [&str; 4] = [
     "macdrv_functions",
     "macdrv_view_create_metal_view",
     "macdrv_view_get_metal_layer",
@@ -36,14 +36,14 @@ pub const DXMT_REQUIRED_MACDRV_SYMBOLS: [&str; 4] = [
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum EngineKind {
+pub(crate) enum EngineKind {
     Wine,
     Dxmt,
     D3dmetal,
 }
 
 impl EngineKind {
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Wine => "wine",
             Self::Dxmt => "dxmt",
@@ -53,61 +53,61 @@ impl EngineKind {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct WineEngine {
-    pub id: String,
-    pub kind: EngineKind,
-    pub version: String,
+pub(crate) struct WineEngine {
+    pub(crate) id: String,
+    pub(crate) kind: EngineKind,
+    pub(crate) version: String,
     /// Relative path from `engines/wine/<id>/` to the Wine root containing `bin/wine`.
-    pub root: String,
+    pub(crate) root: String,
     /// Relative path from `root` to `wine` executable.
-    pub wine_bin: String,
+    pub(crate) wine_bin: String,
     /// Relative path from `root` to `wineserver` executable.
-    pub wineserver_bin: String,
-    pub supports_msync: bool,
-    pub supports_esync: bool,
-    pub supports_dxmt_metal_view: bool,
-    pub supports_wow64: bool,
+    pub(crate) wineserver_bin: String,
+    pub(crate) supports_msync: bool,
+    pub(crate) supports_esync: bool,
+    pub(crate) supports_dxmt_metal_view: bool,
+    pub(crate) supports_wow64: bool,
     #[serde(default)]
-    pub sha256: Option<String>,
+    pub(crate) sha256: Option<String>,
 }
 
 impl WineEngine {
-    pub fn engine_dir(&self, paths: &PhotonPaths) -> PathBuf {
+    pub(crate) fn engine_dir(&self, paths: &PhotonPaths) -> PathBuf {
         paths.engines_wine_dir().join(&self.id)
     }
 
-    pub fn root_path(&self, paths: &PhotonPaths) -> PathBuf {
+    pub(crate) fn root_path(&self, paths: &PhotonPaths) -> PathBuf {
         join_rel(&self.engine_dir(paths), &self.root)
     }
 
-    pub fn wine_bin_path(&self, paths: &PhotonPaths) -> PathBuf {
+    pub(crate) fn wine_bin_path(&self, paths: &PhotonPaths) -> PathBuf {
         self.root_path(paths).join(&self.wine_bin)
     }
 
-    pub fn wineserver_bin_path(&self, paths: &PhotonPaths) -> PathBuf {
+    pub(crate) fn wineserver_bin_path(&self, paths: &PhotonPaths) -> PathBuf {
         self.root_path(paths).join(&self.wineserver_bin)
     }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct DxmtEngine {
-    pub id: String,
-    pub kind: EngineKind,
-    pub version: String,
+pub(crate) struct DxmtEngine {
+    pub(crate) id: String,
+    pub(crate) kind: EngineKind,
+    pub(crate) version: String,
     /// Relative path from `engines/dxmt/<id>/` to the DXMT root containing `x86_64-unix` / `x86_64-windows`.
-    pub root: String,
-    pub supports_64bit: bool,
-    pub supports_32bit: bool,
+    pub(crate) root: String,
+    pub(crate) supports_64bit: bool,
+    pub(crate) supports_32bit: bool,
     #[serde(default)]
-    pub sha256: Option<String>,
+    pub(crate) sha256: Option<String>,
 }
 
 impl DxmtEngine {
-    pub fn engine_dir(&self, paths: &PhotonPaths) -> PathBuf {
+    pub(crate) fn engine_dir(&self, paths: &PhotonPaths) -> PathBuf {
         paths.engines_dxmt_dir().join(&self.id)
     }
 
-    pub fn root_path(&self, paths: &PhotonPaths) -> PathBuf {
+    pub(crate) fn root_path(&self, paths: &PhotonPaths) -> PathBuf {
         join_rel(&self.engine_dir(paths), &self.root)
     }
 }
@@ -115,29 +115,30 @@ impl DxmtEngine {
 /// Externally mounted D3DMetal (GPTK) reference metadata.
 /// Photon stores ONLY this manifest — never copies or redistributes Apple binaries.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct D3dMetalEngine {
-    pub id: String,
-    pub kind: EngineKind,
-    pub version: String,
-    pub source_path: PathBuf,
-    pub external_dir: PathBuf,
-    pub wine_x64_dir: PathBuf,
-    pub dll_files: Vec<String>,
+pub(crate) struct D3dMetalEngine {
+    pub(crate) id: String,
+    pub(crate) kind: EngineKind,
+    pub(crate) version: String,
+    pub(crate) source_path: PathBuf,
+    pub(crate) external_dir: PathBuf,
+    pub(crate) wine_x64_dir: PathBuf,
+    pub(crate) dll_files: Vec<String>,
 }
 
 impl D3dMetalEngine {
-    pub fn engine_dir(&self, paths: &PhotonPaths) -> PathBuf {
+    #[cfg(test)]
+    fn engine_dir(&self, paths: &PhotonPaths) -> PathBuf {
         paths.engines_d3dmetal_dir().join(&self.id)
     }
 
-    pub fn external_available(&self) -> bool {
+    pub(crate) fn external_available(&self) -> bool {
         self.external_dir.join("D3DMetal.framework").is_dir()
             && self.external_dir.join("libd3dshared.dylib").is_file()
             && self.wine_x64_dir.is_dir()
     }
 }
 
-pub fn join_rel(base: &Path, rel: &str) -> PathBuf {
+pub(crate) fn join_rel(base: &Path, rel: &str) -> PathBuf {
     let trimmed = rel.trim();
     if trimmed.is_empty() || trimmed == "." {
         base.to_path_buf()
@@ -146,7 +147,7 @@ pub fn join_rel(base: &Path, rel: &str) -> PathBuf {
     }
 }
 
-pub fn validate_engine_id(id: &str) -> Result<()> {
+pub(crate) fn validate_engine_id(id: &str) -> Result<()> {
     if validate_id(id) {
         Ok(())
     } else {
@@ -155,7 +156,7 @@ pub fn validate_engine_id(id: &str) -> Result<()> {
 }
 
 /// Generate a collision-free staging path within `parent` using PID + monotonic counter.
-pub fn unique_staging_path(parent: &Path, label: &str) -> PathBuf {
+pub(crate) fn unique_staging_path(parent: &Path, label: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -164,7 +165,7 @@ pub fn unique_staging_path(parent: &Path, label: &str) -> PathBuf {
 
 /// APFS Copy-on-Write clone using `/bin/cp -c -P -R` (NEVER `-r`, which follows symlinks
 /// like `dosdevices/z: -> /` on macOS!). Falls back to `/bin/cp -P -R` if `cp -c` fails.
-pub fn cow_clone_dir(src: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn cow_clone_dir(src: &Path, dst: &Path) -> Result<()> {
     let cow = Command::new("/bin/cp")
         .args(["-c", "-P", "-R"])
         .arg(src)
@@ -222,7 +223,7 @@ pub fn cow_clone_dir(src: &Path, dst: &Path) -> Result<()> {
 /// Remove `com.apple.quarantine` recursively on macOS without following symlinks (`-drs`),
 /// ignoring harmless missing-xattr errors.
 #[cfg(target_os = "macos")]
-pub fn strip_quarantine(path: &Path) {
+pub(crate) fn strip_quarantine(path: &Path) {
     let _ = Command::new("/usr/bin/xattr")
         .args(["-drs", "com.apple.quarantine"])
         .arg(path)
@@ -230,12 +231,12 @@ pub fn strip_quarantine(path: &Path) {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn strip_quarantine(_path: &Path) {}
+pub(crate) fn strip_quarantine(_path: &Path) {}
 
 /// Recursively add owner write permission (`u+w`) without following symlinks.
 ///
 /// Uses `fs::symlink_metadata` so links such as `dosdevices/z: -> /` are always skipped.
-pub fn make_writable_no_follow(root: &Path) -> Result<()> {
+pub(crate) fn make_writable_no_follow(root: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(root).map_err(|source| PhotonError::Io {
         path: root.to_path_buf(),
         source,
@@ -277,7 +278,7 @@ pub fn make_writable_no_follow(root: &Path) -> Result<()> {
 }
 
 /// Recursively strip write bits (preserving read/exec bits) without following symlinks.
-pub fn set_readonly_no_follow(root: &Path) -> Result<()> {
+pub(crate) fn set_readonly_no_follow(root: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(root).map_err(|source| PhotonError::Io {
         path: root.to_path_buf(),
         source,
@@ -319,7 +320,7 @@ pub fn set_readonly_no_follow(root: &Path) -> Result<()> {
 }
 
 /// Force-remove a directory tree (restoring owner write bits first without following symlinks).
-pub fn remove_dir_force(path: &Path) -> Result<()> {
+pub(crate) fn remove_dir_force(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path).map_err(|source| PhotonError::Io {
         path: path.to_path_buf(),
         source,
@@ -345,7 +346,7 @@ pub fn remove_dir_force(path: &Path) -> Result<()> {
 /// - `<dir>/wswine.bundle/bin/wine`
 /// - `<dir>/Contents/Resources/wine/bin/wine`
 /// - `<dir>/*.app/Contents/Resources/wine/bin/wine`
-pub fn discover_wine_root(engine_dir: &Path) -> Result<String> {
+fn discover_wine_root(engine_dir: &Path) -> Result<String> {
     let direct_candidates = [".", "wswine.bundle", "Contents/Resources/wine"];
 
     for rel in direct_candidates {
@@ -394,7 +395,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// Parse symbol names from `nm` output (`<addr> <type> <name>` or `<type> <name>`).
 /// Strips a single leading `_` (Mach-O C symbol prefix).
-pub fn parse_nm_symbols(output: &str) -> HashSet<String> {
+fn parse_nm_symbols(output: &str) -> HashSet<String> {
     let mut symbols = HashSet::new();
     for line in output.lines() {
         let line = line.trim();
@@ -502,15 +503,15 @@ fn probe_has_string_marker(path: &Path, probe: &BinaryProbe, markers: &[&[u8]]) 
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct WineCapabilities {
-    pub supports_msync: bool,
-    pub supports_esync: bool,
-    pub supports_dxmt_metal_view: bool,
-    pub supports_wow64: bool,
+struct WineCapabilities {
+    supports_msync: bool,
+    supports_esync: bool,
+    supports_dxmt_metal_view: bool,
+    supports_wow64: bool,
 }
 
 /// Probe Wine capabilities using Mach-O `nm` symbol table inspection (with non-Mach-O byte fallback).
-pub fn probe_wine_capabilities(wine_root: &Path) -> WineCapabilities {
+fn probe_wine_capabilities(wine_root: &Path) -> WineCapabilities {
     let ntdll_path = wine_root.join("lib/wine/x86_64-unix/ntdll.so");
     let wineserver_path = wine_root.join("bin/wineserver");
     let winemac_path = wine_root.join("lib/wine/x86_64-unix/winemac.so");
@@ -598,11 +599,11 @@ fn read_wine_version(wine_root: &Path, fallback: &str) -> String {
     fallback.to_string()
 }
 
-pub fn register_wine(paths: &PhotonPaths, id: &str, source_path: &Path) -> Result<WineEngine> {
+pub(crate) fn register_wine(paths: &PhotonPaths, id: &str, source_path: &Path) -> Result<WineEngine> {
     register_wine_with_sha256(paths, id, source_path, None)
 }
 
-pub(crate) fn register_wine_with_sha256(
+pub(super) fn register_wine_with_sha256(
     paths: &PhotonPaths,
     id: &str,
     source_path: &Path,
@@ -681,11 +682,11 @@ pub(crate) fn register_wine_with_sha256(
     result
 }
 
-pub fn register_dxmt(paths: &PhotonPaths, id: &str, source_path: &Path) -> Result<DxmtEngine> {
+pub(crate) fn register_dxmt(paths: &PhotonPaths, id: &str, source_path: &Path) -> Result<DxmtEngine> {
     register_dxmt_with_sha256(paths, id, source_path, None)
 }
 
-pub(crate) fn register_dxmt_with_sha256(
+pub(super) fn register_dxmt_with_sha256(
     paths: &PhotonPaths,
     id: &str,
     source_path: &Path,
@@ -761,7 +762,7 @@ pub(crate) fn register_dxmt_with_sha256(
     result
 }
 
-pub fn validate_rel_path(rel: &str, field: &str) -> Result<()> {
+fn validate_rel_path(rel: &str, field: &str) -> Result<()> {
     let trimmed = rel.trim();
     if trimmed.is_empty() || trimmed == "." {
         return Ok(());
@@ -795,7 +796,7 @@ fn validate_plain_dll_name(name: &str) -> Result<()> {
     }
 }
 
-pub fn load_wine_engine(paths: &PhotonPaths, id: &str) -> Result<WineEngine> {
+pub(crate) fn load_wine_engine(paths: &PhotonPaths, id: &str) -> Result<WineEngine> {
     validate_engine_id(id)?;
     let manifest = paths.engines_wine_dir().join(id).join(ENGINE_MANIFEST);
     if !manifest.is_file() {
@@ -811,7 +812,7 @@ pub fn load_wine_engine(paths: &PhotonPaths, id: &str) -> Result<WineEngine> {
     Ok(engine)
 }
 
-pub fn load_dxmt_engine(paths: &PhotonPaths, id: &str) -> Result<DxmtEngine> {
+pub(crate) fn load_dxmt_engine(paths: &PhotonPaths, id: &str) -> Result<DxmtEngine> {
     validate_engine_id(id)?;
     let manifest = paths.engines_dxmt_dir().join(id).join(ENGINE_MANIFEST);
     if !manifest.is_file() {
@@ -825,17 +826,17 @@ pub fn load_dxmt_engine(paths: &PhotonPaths, id: &str) -> Result<DxmtEngine> {
     Ok(engine)
 }
 
-pub fn list_wine_engines(paths: &PhotonPaths) -> Result<Vec<WineEngine>> {
+pub(crate) fn list_wine_engines(paths: &PhotonPaths) -> Result<Vec<WineEngine>> {
     list_engines_in(&paths.engines_wine_dir())
 }
 
-pub fn list_dxmt_engines(paths: &PhotonPaths) -> Result<Vec<DxmtEngine>> {
+pub(crate) fn list_dxmt_engines(paths: &PhotonPaths) -> Result<Vec<DxmtEngine>> {
     list_engines_in(&paths.engines_dxmt_dir())
 }
 
 /// Discover `(external_dir, wine_x64_dir, dll_files)` inside a user-supplied GPTK directory.
 /// Supports `<root>/redist/lib`, `<root>/lib`, and direct `<root>` layouts.
-pub fn discover_d3dmetal_dirs(root: &Path) -> Result<(PathBuf, PathBuf, Vec<String>)> {
+fn discover_d3dmetal_dirs(root: &Path) -> Result<(PathBuf, PathBuf, Vec<String>)> {
     let candidates = [root.join("redist/lib"), root.join("lib"), root.to_path_buf()];
     let mut diagnostics = Vec::new();
 
@@ -887,7 +888,7 @@ pub fn discover_d3dmetal_dirs(root: &Path) -> Result<(PathBuf, PathBuf, Vec<Stri
 
 /// Import an external D3DMetal (GPTK) directory by writing ONLY `engine.toml` metadata.
 /// Zero Apple closed-source binaries are copied into Photon's data directory.
-pub fn import_d3dmetal(
+pub(crate) fn import_d3dmetal(
     paths: &PhotonPaths,
     id: &str,
     source_path: &Path,
@@ -951,7 +952,7 @@ pub fn import_d3dmetal(
     Ok(engine)
 }
 
-pub fn load_d3dmetal_engine(paths: &PhotonPaths, id: &str) -> Result<D3dMetalEngine> {
+pub(crate) fn load_d3dmetal_engine(paths: &PhotonPaths, id: &str) -> Result<D3dMetalEngine> {
     validate_engine_id(id)?;
     let manifest = paths.engines_d3dmetal_dir().join(id).join(ENGINE_MANIFEST);
     if !manifest.is_file() {
@@ -967,19 +968,19 @@ pub fn load_d3dmetal_engine(paths: &PhotonPaths, id: &str) -> Result<D3dMetalEng
     Ok(engine)
 }
 
-pub fn list_d3dmetal_engines(paths: &PhotonPaths) -> Result<Vec<D3dMetalEngine>> {
+pub(crate) fn list_d3dmetal_engines(paths: &PhotonPaths) -> Result<Vec<D3dMetalEngine>> {
     list_engines_in(&paths.engines_d3dmetal_dir())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EngineInspection {
-    pub kind: EngineKind,
-    pub id: String,
-    pub version: String,
-    pub root: String,
-    pub sha256: Option<String>,
-    pub overlays: Vec<String>,
-    pub prefixes: Vec<String>,
+pub(crate) struct EngineInspection {
+    pub(crate) kind: EngineKind,
+    pub(crate) id: String,
+    pub(crate) version: String,
+    pub(crate) root: String,
+    pub(crate) sha256: Option<String>,
+    pub(crate) overlays: Vec<String>,
+    pub(crate) prefixes: Vec<String>,
 }
 
 fn overlay_matches_engine(overlay_dir: &Path, name: &str, kind: EngineKind, id: &str) -> bool {
@@ -1067,7 +1068,7 @@ fn find_referencing_prefixes(paths: &PhotonPaths, kind: EngineKind, id: &str) ->
     matches
 }
 
-pub fn inspect_wine_engine(paths: &PhotonPaths, id: &str) -> Result<EngineInspection> {
+pub(crate) fn inspect_wine_engine(paths: &PhotonPaths, id: &str) -> Result<EngineInspection> {
     let e = load_wine_engine(paths, id)?;
     Ok(EngineInspection {
         kind: EngineKind::Wine,
@@ -1080,7 +1081,7 @@ pub fn inspect_wine_engine(paths: &PhotonPaths, id: &str) -> Result<EngineInspec
     })
 }
 
-pub fn inspect_dxmt_engine(paths: &PhotonPaths, id: &str) -> Result<EngineInspection> {
+pub(crate) fn inspect_dxmt_engine(paths: &PhotonPaths, id: &str) -> Result<EngineInspection> {
     let e = load_dxmt_engine(paths, id)?;
     Ok(EngineInspection {
         kind: EngineKind::Dxmt,
@@ -1093,7 +1094,7 @@ pub fn inspect_dxmt_engine(paths: &PhotonPaths, id: &str) -> Result<EngineInspec
     })
 }
 
-pub fn inspect_d3dmetal_engine(paths: &PhotonPaths, id: &str) -> Result<EngineInspection> {
+pub(crate) fn inspect_d3dmetal_engine(paths: &PhotonPaths, id: &str) -> Result<EngineInspection> {
     let e = load_d3dmetal_engine(paths, id)?;
     let status = if e.external_available() {
         format!("external: {}", e.source_path.display())
@@ -1111,7 +1112,7 @@ pub fn inspect_d3dmetal_engine(paths: &PhotonPaths, id: &str) -> Result<EngineIn
     })
 }
 
-pub fn remove_engine(paths: &PhotonPaths, kind: EngineKind, id: &str, force: bool) -> Result<()> {
+pub(crate) fn remove_engine(paths: &PhotonPaths, kind: EngineKind, id: &str, force: bool) -> Result<()> {
     validate_engine_id(id)?;
     let engine_dir = match kind {
         EngineKind::Wine => paths.engines_wine_dir().join(id),
@@ -1185,7 +1186,7 @@ fn list_engines_in<T: for<'de> Deserialize<'de>>(dir: &Path) -> Result<Vec<T>> {
     Ok(items)
 }
 
-pub fn write_toml_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn write_toml_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let encoded = toml::to_string_pretty(value)
         .map_err(|e| PhotonError::CorruptManifest(format!("toml serialize failed: {e}")))?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -1211,7 +1212,7 @@ pub fn write_toml_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     })
 }
 
-pub fn read_toml_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
+pub(crate) fn read_toml_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
     let content = fs::read_to_string(path).map_err(|source| PhotonError::Io {
         path: path.to_path_buf(),
         source,

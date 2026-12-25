@@ -16,18 +16,18 @@ use crate::recipe::{
     ProcessOverrides, Recipe, SCHEMA_VERSION, validate_id,
 };
 
-pub const DEFAULT_RECIPES_SOURCE: &str =
+pub(crate) const DEFAULT_RECIPES_SOURCE: &str =
     "https://raw.githubusercontent.com/lizzz0523/photon/main/recipes";
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum RecipeCategory {
+pub(crate) enum RecipeCategory {
     Game,
     Benchmark,
 }
 
 impl RecipeCategory {
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Game => "game",
             Self::Benchmark => "benchmark",
@@ -36,64 +36,64 @@ impl RecipeCategory {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct TemplateMeta {
-    pub id: String,
-    pub name: String,
-    pub category: RecipeCategory,
+struct TemplateMeta {
+    id: String,
+    name: String,
+    category: RecipeCategory,
     #[serde(default)]
-    pub steam_app_id: Option<u32>,
+    steam_app_id: Option<u32>,
     #[serde(default)]
-    pub tags: Vec<String>,
+    tags: Vec<String>,
     #[serde(default)]
-    pub verified_os: Option<String>,
+    verified_os: Option<String>,
     #[serde(default)]
-    pub verified_chip: Option<String>,
+    verified_chip: Option<String>,
     #[serde(default)]
-    pub notes: Option<String>,
+    notes: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct TemplateGameConfig {
-    pub exe_rel: String,
+struct TemplateGameConfig {
+    exe_rel: String,
     #[serde(default)]
-    pub args: Vec<String>,
+    args: Vec<String>,
     #[serde(default)]
-    pub workdir_rel: Option<String>,
+    workdir_rel: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct RecipeTemplate {
-    pub schema_version: u32,
-    pub meta: TemplateMeta,
-    pub game: TemplateGameConfig,
-    pub engine: EngineConfig,
-    pub graphics: GraphicsConfig,
+struct RecipeTemplate {
+    schema_version: u32,
+    meta: TemplateMeta,
+    game: TemplateGameConfig,
+    engine: EngineConfig,
+    graphics: GraphicsConfig,
     #[serde(default)]
-    pub prefix: PrefixConfig,
+    prefix: PrefixConfig,
     #[serde(default)]
-    pub env: BTreeMap<String, String>,
+    env: BTreeMap<String, String>,
     #[serde(default)]
-    pub process_overrides: ProcessOverrides,
+    process_overrides: ProcessOverrides,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct RecipeIndexEntry {
-    pub id: String,
-    pub name: String,
-    pub category: RecipeCategory,
-    pub path: String,
-    pub sha256: String,
+pub(crate) struct RecipeIndexEntry {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) category: RecipeCategory,
+    path: String,
+    sha256: String,
     #[serde(default)]
-    pub tags: Vec<String>,
-    pub wine: String,
-    pub backend: GraphicsBackendKind,
-    pub arch: PrefixArch,
+    pub(crate) tags: Vec<String>,
+    pub(crate) wine: String,
+    pub(crate) backend: GraphicsBackendKind,
+    pub(crate) arch: PrefixArch,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct RecipeIndex {
-    pub schema_version: u32,
-    pub entries: Vec<RecipeIndexEntry>,
+pub(crate) struct RecipeIndex {
+    schema_version: u32,
+    pub(crate) entries: Vec<RecipeIndexEntry>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -102,17 +102,17 @@ struct SourceRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApplyResult {
-    pub id: String,
-    pub output_path: PathBuf,
-    pub sha256: String,
-    pub warnings: Vec<String>,
+pub(crate) struct ApplyResult {
+    pub(crate) id: String,
+    pub(crate) output_path: PathBuf,
+    pub(crate) sha256: String,
+    pub(crate) warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RepoValidationReport {
-    pub entry_count: usize,
-    pub validated_ids: Vec<String>,
+pub(crate) struct RepoValidationReport {
+    pub(crate) entry_count: usize,
+    pub(crate) validated_ids: Vec<String>,
 }
 
 fn sha256_hex_lower(bytes: &[u8]) -> String {
@@ -130,7 +130,7 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub fn validate_safe_rel_path(raw: &str, field: &str) -> Result<()> {
+fn validate_safe_rel_path(raw: &str, field: &str) -> Result<()> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(PhotonError::InvalidRecipe(format!(
@@ -165,14 +165,14 @@ pub fn validate_safe_rel_path(raw: &str, field: &str) -> Result<()> {
 }
 
 impl RecipeTemplate {
-    pub fn parse_toml(input: &str) -> Result<Self> {
+    fn parse_toml(input: &str) -> Result<Self> {
         let tmpl: Self =
             toml::from_str(input).map_err(|e| PhotonError::InvalidRecipe(e.to_string()))?;
         tmpl.validate()?;
         Ok(tmpl)
     }
 
-    pub fn validate(&self) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(PhotonError::UnsupportedSchemaVersion {
                 expected: SCHEMA_VERSION,
@@ -213,7 +213,7 @@ impl RecipeTemplate {
         dummy.validate()
     }
 
-    pub fn bind_to_game_dir(&self, game_dir: &Path) -> Result<Recipe> {
+    fn bind_to_game_dir(&self, game_dir: &Path) -> Result<Recipe> {
         self.validate()?;
         let abs_dir = absolutize_if_relative(game_dir)?;
         let exe = abs_dir
@@ -249,14 +249,14 @@ impl RecipeTemplate {
 }
 
 impl RecipeIndex {
-    pub fn parse_toml(input: &str) -> Result<Self> {
+    fn parse_toml(input: &str) -> Result<Self> {
         let index: Self =
             toml::from_str(input).map_err(|e| PhotonError::InvalidRecipe(e.to_string()))?;
         index.validate()?;
         Ok(index)
     }
 
-    pub fn validate(&self) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(PhotonError::UnsupportedSchemaVersion {
                 expected: SCHEMA_VERSION,
@@ -424,7 +424,7 @@ fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<()> {
     })
 }
 
-pub fn sync_index(paths: &PhotonPaths, source: &str, use_proxy: bool) -> Result<RecipeIndex> {
+pub(crate) fn sync_index(paths: &PhotonPaths, source: &str, use_proxy: bool) -> Result<RecipeIndex> {
     let bytes = fetch_source_bytes(source, "index.toml", use_proxy)?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|e| PhotonError::InvalidRecipe(format!("index.toml is not valid UTF-8: {e}")))?;
@@ -445,7 +445,7 @@ pub fn sync_index(paths: &PhotonPaths, source: &str, use_proxy: bool) -> Result<
     Ok(index)
 }
 
-pub fn load_cached_index(paths: &PhotonPaths) -> Result<(String, RecipeIndex)> {
+pub(crate) fn load_cached_index(paths: &PhotonPaths) -> Result<(String, RecipeIndex)> {
     let index_path = paths.community_index_file();
     if !index_path.is_file() {
         return Err(PhotonError::InvalidInput(
@@ -467,7 +467,7 @@ pub fn load_cached_index(paths: &PhotonPaths) -> Result<(String, RecipeIndex)> {
     Ok((source, index))
 }
 
-pub fn search_index<'a>(index: &'a RecipeIndex, query: Option<&str>) -> Vec<&'a RecipeIndexEntry> {
+pub(crate) fn search_index<'a>(index: &'a RecipeIndex, query: Option<&str>) -> Vec<&'a RecipeIndexEntry> {
     let q = query.map(|s| s.trim().to_ascii_lowercase());
     index
         .entries
@@ -487,7 +487,7 @@ pub fn search_index<'a>(index: &'a RecipeIndex, query: Option<&str>) -> Vec<&'a 
         .collect()
 }
 
-pub fn apply_recipe(
+pub(crate) fn apply_recipe(
     paths: &PhotonPaths,
     id: &str,
     game_dir: &Path,
@@ -606,7 +606,7 @@ fn collect_toml_files_no_follow(root: &Path, dir: &Path, out: &mut Vec<String>) 
     Ok(())
 }
 
-pub fn validate_recipes_repo(repo_dir: &Path) -> Result<RepoValidationReport> {
+pub(crate) fn validate_recipes_repo(repo_dir: &Path) -> Result<RepoValidationReport> {
     let index_path = repo_dir.join("index.toml");
     let index_meta = fs::symlink_metadata(&index_path).map_err(|source| PhotonError::Io {
         path: index_path.clone(),
@@ -710,7 +710,7 @@ pub fn validate_recipes_repo(repo_dir: &Path) -> Result<RepoValidationReport> {
     })
 }
 
-pub fn list_local_recipes(paths: &PhotonPaths) -> Result<Vec<(PathBuf, Recipe)>> {
+pub(crate) fn list_local_recipes(paths: &PhotonPaths) -> Result<Vec<(PathBuf, Recipe)>> {
     let dir = paths.recipes_dir();
     if !dir.is_dir() {
         return Ok(Vec::new());
@@ -738,7 +738,7 @@ pub fn list_local_recipes(paths: &PhotonPaths) -> Result<Vec<(PathBuf, Recipe)>>
     Ok(items)
 }
 
-pub fn resolve_recipe_path(paths: &PhotonPaths, arg: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_recipe_path(paths: &PhotonPaths, arg: &Path) -> Result<PathBuf> {
     if arg.is_file() {
         return Ok(arg.to_path_buf());
     }

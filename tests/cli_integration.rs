@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
-use photon::engine::download::{DownloadConfig, compute_file_sha256, download_file};
+use photon::{DownloadConfig, PhotonPaths, compute_file_sha256, download_file, ensure_winetricks};
 use tempfile::TempDir;
 
 fn photon_cmd(photon_home: &Path) -> Command {
@@ -849,7 +849,7 @@ fn loopback_winetricks_tamper_recovery_and_sha256_mismatch() {
     let srv = spawn_http_server(script.clone(), ServerMode::NoRange200Only);
     let url = format!("{}/winetricks", srv.base_url);
 
-    let paths = photon::paths::PhotonPaths::resolve_from_env(Some(&home), None, None, None, None)
+    let paths = PhotonPaths::resolve_from_env(Some(&home), None, None, None, None)
         .unwrap();
     paths.ensure_dirs().unwrap();
 
@@ -860,7 +860,7 @@ fn loopback_winetricks_tamper_recovery_and_sha256_mismatch() {
 
     // 1. Mismatched sha256 fails cleanly with ChecksumMismatch
     let wrong_sha = "0".repeat(64);
-    let err = photon::prefix::deps::ensure_winetricks(&paths, Some(&url), Some(&wrong_sha), false)
+    let err = ensure_winetricks(&paths, Some(&url), Some(&wrong_sha), false)
         .expect_err("mismatched sha256 must fail");
     assert!(
         err.to_string().to_ascii_lowercase().contains("checksum mismatch"),
@@ -869,7 +869,7 @@ fn loopback_winetricks_tamper_recovery_and_sha256_mismatch() {
 
     // 2. Valid sha256 recovers automatically by re-downloading over the tampered cache
     let recovered =
-        photon::prefix::deps::ensure_winetricks(&paths, Some(&url), Some(&valid_sha), false)
+        ensure_winetricks(&paths, Some(&url), Some(&valid_sha), false)
             .expect("ensure_winetricks must recover from tampered cache");
     assert_eq!(fs::read(&recovered).unwrap(), script);
     assert_eq!(compute_file_sha256(&recovered).unwrap(), valid_sha);

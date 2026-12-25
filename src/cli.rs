@@ -36,13 +36,13 @@ use crate::tui::run_tui;
     name = "photon",
     about = "Declarative Windows game launcher orchestrator for macOS"
 )]
-pub struct Cli {
+struct Cli {
     #[command(subcommand)]
-    pub command: Commands,
+    command: Commands,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum Commands {
+enum Commands {
     /// Show resolved config, data, and cache paths
     Paths {
         /// Output paths as JSON
@@ -124,7 +124,7 @@ pub enum Commands {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum RecipeCommands {
+enum RecipeCommands {
     /// Validate a game.toml v1 recipe
     Validate {
         /// Recipe game ID (from config/recipes/<id>.toml) or path to game.toml
@@ -171,7 +171,7 @@ pub enum RecipeCommands {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum EngineCommands {
+enum EngineCommands {
     /// Register a local Wine or DXMT engine
     Register {
         /// Engine kind to register (wine or dxmt)
@@ -246,7 +246,7 @@ pub enum EngineCommands {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum CacheCommands {
+enum CacheCommands {
     /// Remove cached downloads, DXMT shader caches, logs, or runtime overlays (combinable flags)
     #[command(group(
         ArgGroup::new("cache_targets")
@@ -274,25 +274,25 @@ pub enum CacheCommands {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum ManagedEngineKindArg {
+enum ManagedEngineKindArg {
     Wine,
     Dxmt,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum EngineKindArg {
+enum EngineKindArg {
     Wine,
     Dxmt,
     D3dmetal,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum ImportEngineKindArg {
+enum ImportEngineKindArg {
     D3dmetal,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum PrefixCommands {
+enum PrefixCommands {
     /// Remove a game's prefix directory
     Rm { game_id: String },
     /// Reset a game's prefix from its base prefix
@@ -310,7 +310,7 @@ pub enum PrefixCommands {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum DepsCommands {
+enum DepsCommands {
     /// Install one or more winetricks verbs into a prefix
     Install {
         /// Game ID of an initialized prefix
@@ -342,7 +342,7 @@ pub enum DepsCommands {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum SnapshotCommands {
+enum SnapshotCommands {
     /// Create an APFS CoW snapshot of a game's prefix
     Create {
         game_id: String,

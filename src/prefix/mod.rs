@@ -1,7 +1,7 @@
-pub mod appdefaults;
-pub mod deps;
-pub mod registry;
-pub mod snapshot;
+pub(crate) mod appdefaults;
+pub(crate) mod deps;
+mod registry;
+pub(crate) mod snapshot;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -26,37 +26,37 @@ use crate::prefix::registry::ensure_crash_dialog_disabled;
 use crate::prefix::snapshot::{SNAPSHOT_MANIFEST, SnapshotMetadata};
 use crate::recipe::{PrefixArch, Recipe, validate_game_id, validate_id};
 
-pub const PREFIX_MANIFEST: &str = "prefix.toml";
+pub(crate) const PREFIX_MANIFEST: &str = "prefix.toml";
 const BASE_READY_MARKER: &str = ".photon-base-ready";
-pub const HEADLESS_DLL_OVERRIDES: &str = "mscoree,mshtml,winemenubuilder.exe=d";
+const HEADLESS_DLL_OVERRIDES: &str = "mscoree,mshtml,winemenubuilder.exe=d";
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct PrefixMetadata {
-    pub game_id: String,
-    pub wine_id: String,
-    pub backend: String,
-    pub backend_version: Option<String>,
-    pub arch: PrefixArch,
-    pub headless_safe: bool,
+pub(crate) struct PrefixMetadata {
+    pub(crate) game_id: String,
+    pub(crate) wine_id: String,
+    pub(crate) backend: String,
+    pub(crate) backend_version: Option<String>,
+    pub(crate) arch: PrefixArch,
+    pub(crate) headless_safe: bool,
     #[serde(default)]
-    pub managed_app_defaults: BTreeMap<String, Vec<String>>,
+    pub(crate) managed_app_defaults: BTreeMap<String, Vec<String>>,
     #[serde(default)]
-    pub managed_global_dll_overrides: Vec<String>,
+    pub(crate) managed_global_dll_overrides: Vec<String>,
     #[serde(default)]
-    pub installed_deps: Vec<String>,
+    pub(crate) installed_deps: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InitSummary {
-    pub game_id: String,
-    pub wine_id: String,
-    pub backend: String,
-    pub overlay_dir: PathBuf,
-    pub base_prefix_dir: PathBuf,
-    pub prefix_dir: PathBuf,
+pub(crate) struct InitSummary {
+    pub(crate) game_id: String,
+    pub(crate) wine_id: String,
+    pub(crate) backend: String,
+    pub(crate) overlay_dir: PathBuf,
+    pub(crate) base_prefix_dir: PathBuf,
+    pub(crate) prefix_dir: PathBuf,
 }
 
-pub fn isolated_wine_env(
+fn isolated_wine_env(
     paths: &PhotonPaths,
     prefix_dir: &Path,
     dll_overrides: &str,
@@ -64,7 +64,7 @@ pub fn isolated_wine_env(
     isolated_wine_env_for_arch(paths, prefix_dir, dll_overrides, PrefixArch::Win64)
 }
 
-pub fn isolated_wine_env_for_arch(
+fn isolated_wine_env_for_arch(
     paths: &PhotonPaths,
     prefix_dir: &Path,
     dll_overrides: &str,
@@ -94,11 +94,11 @@ pub fn isolated_wine_env_for_arch(
     env
 }
 
-pub fn isolated_wine_env_remove() -> Vec<String> {
+fn isolated_wine_env_remove() -> Vec<String> {
     isolated_wine_env_remove_for_arch(PrefixArch::Win64)
 }
 
-pub fn isolated_wine_env_remove_for_arch(arch: PrefixArch) -> Vec<String> {
+fn isolated_wine_env_remove_for_arch(arch: PrefixArch) -> Vec<String> {
     let mut remove = vec![
         "WINEMSYNC".to_string(),
         "WINEESYNC".to_string(),
@@ -112,7 +112,7 @@ pub fn isolated_wine_env_remove_for_arch(arch: PrefixArch) -> Vec<String> {
     remove
 }
 
-pub(crate) fn read_tail_lossy(path: &Path, max_bytes: usize) -> String {
+fn read_tail_lossy(path: &Path, max_bytes: usize) -> String {
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(_) => return String::new(),
@@ -165,7 +165,7 @@ fn create_private_temp_file(dir: &Path, label: &str) -> Result<(PathBuf, File)> 
 /// Pure-std bounded-timeout Wine runner. Captures stderr to a private temp file for failure
 /// diagnostics, polls `try_wait()` until completion or timeout, and kills child + `wineserver -k`
 /// on timeout.
-pub fn run_wine_with_timeout(
+fn run_wine_with_timeout(
     bin: &Path,
     args: &[&str],
     wineserver_bin: &Path,
@@ -251,7 +251,7 @@ pub fn run_wine_with_timeout(
     result
 }
 
-pub fn kill_wineserver(
+pub(crate) fn kill_wineserver(
     wineserver_bin: &Path,
     envs: &[(String, String)],
     env_remove: &[String],
@@ -282,7 +282,7 @@ pub fn kill_wineserver(
 
 /// Wait for `wineserver -w` with a bounded timeout. On timeout, kills ONLY the
 /// waiter process and NEVER invokes `wineserver -k` (safe for `PrefixMode::Shared`).
-pub fn wait_wineserver_with_timeout(
+pub(crate) fn wait_wineserver_with_timeout(
     wineserver_bin: &Path,
     envs: &[(String, String)],
     env_remove: &[String],
@@ -353,7 +353,7 @@ fn base_prefix_is_ready(base_dir: &Path, require_headless_safe: bool) -> bool {
         .unwrap_or(false)
 }
 
-pub fn ensure_base_prefix(
+fn ensure_base_prefix(
     paths: &PhotonPaths,
     overlay: &OverlayRuntime,
     wine_id: &str,
@@ -501,13 +501,13 @@ fn check_prefix_metadata_match(existing: &PrefixMetadata, recipe: &Recipe) -> Re
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrefixCloneSource {
-    pub game_id: String,
-    pub snapshot_id: Option<String>,
+pub(crate) struct PrefixCloneSource {
+    pub(crate) game_id: String,
+    pub(crate) snapshot_id: Option<String>,
 }
 
 impl PrefixCloneSource {
-    pub fn parse(raw: &str) -> Result<Self> {
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
         if raw.is_empty() {
             return Err(PhotonError::InvalidInput(
                 "prefix clone source must not be empty".to_string(),
@@ -549,13 +549,13 @@ impl PrefixCloneSource {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct InitOptions {
-    pub skip_deps: bool,
-    pub recreate: bool,
-    pub from_prefix: Option<PrefixCloneSource>,
+pub(crate) struct InitOptions {
+    pub(crate) skip_deps: bool,
+    pub(crate) recreate: bool,
+    pub(crate) from_prefix: Option<PrefixCloneSource>,
 }
 
-pub fn init_recipe_prefix(paths: &PhotonPaths, recipe: &Recipe) -> Result<InitSummary> {
+pub(crate) fn init_recipe_prefix(paths: &PhotonPaths, recipe: &Recipe) -> Result<InitSummary> {
     init_recipe_prefix_with_options(
         paths,
         recipe,
@@ -567,7 +567,7 @@ pub fn init_recipe_prefix(paths: &PhotonPaths, recipe: &Recipe) -> Result<InitSu
     )
 }
 
-pub fn init_recipe_prefix_with_deps(
+pub(crate) fn init_recipe_prefix_with_deps(
     paths: &PhotonPaths,
     recipe: &Recipe,
     skip_deps: bool,
@@ -873,7 +873,7 @@ fn restore_dir_backend_backups(dir: &Path, src_backend: &str) -> Result<()> {
 
 /// Restore stock Wine backend DLLs from `.bak` backups and remove backend-only DLLs that have no
 /// stock Wine backup. Rejects any symlinked staging path component.
-pub fn restore_prefix_backend_backups(staging_pfx: &Path, src_backend: &str) -> Result<()> {
+fn restore_prefix_backend_backups(staging_pfx: &Path, src_backend: &str) -> Result<()> {
     for dir_name in ["system32", "syswow64"] {
         let Some(dir) =
             checked_component_path(staging_pfx, &["drive_c", "windows", dir_name])?
@@ -892,7 +892,7 @@ pub fn restore_prefix_backend_backups(staging_pfx: &Path, src_backend: &str) -> 
     Ok(())
 }
 
-pub fn init_recipe_prefix_with_options(
+pub(crate) fn init_recipe_prefix_with_options(
     paths: &PhotonPaths,
     recipe: &Recipe,
     opts: InitOptions,
@@ -1110,7 +1110,7 @@ pub fn init_recipe_prefix_with_options(
     })
 }
 
-pub fn remove_prefix(paths: &PhotonPaths, game_id: &str) -> Result<()> {
+pub(crate) fn remove_prefix(paths: &PhotonPaths, game_id: &str) -> Result<()> {
     validate_game_id(game_id)?;
     let game_dir = paths.game_prefix_dir(game_id);
     if fs::symlink_metadata(&game_dir).is_err() {
@@ -1119,7 +1119,7 @@ pub fn remove_prefix(paths: &PhotonPaths, game_id: &str) -> Result<()> {
     remove_dir_force(&game_dir)
 }
 
-pub fn reset_prefix(paths: &PhotonPaths, game_id: &str) -> Result<PathBuf> {
+pub(crate) fn reset_prefix(paths: &PhotonPaths, game_id: &str) -> Result<PathBuf> {
     validate_game_id(game_id)?;
     let game_dir = paths.game_prefix_dir(game_id);
     let manifest_path = game_dir.join(PREFIX_MANIFEST);

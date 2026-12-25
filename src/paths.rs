@@ -10,21 +10,21 @@ const TM_EXCLUDE_ATTR: &str = "com.apple.metadata:com_apple_backup_excludeItem";
 const TM_EXCLUDE_PLIST: &str = r#"<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><true/></plist>"#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PathMode {
+pub(crate) enum PathMode {
     PhotonHome(PathBuf),
     Xdg,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhotonPaths {
-    pub mode: PathMode,
-    pub config_dir: PathBuf,
-    pub data_dir: PathBuf,
-    pub cache_dir: PathBuf,
+    pub(crate) mode: PathMode,
+    pub(crate) config_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) cache_dir: PathBuf,
 }
 
 impl PhotonPaths {
-    pub fn resolve() -> Result<Self> {
+    pub(crate) fn resolve() -> Result<Self> {
         let photon_home = env::var_os("PHOTON_HOME").map(PathBuf::from);
         let xdg_config = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
         let xdg_data = env::var_os("XDG_DATA_HOME").map(PathBuf::from);
@@ -90,67 +90,67 @@ impl PhotonPaths {
         })
     }
 
-    pub fn recipes_dir(&self) -> PathBuf {
+    pub(crate) fn recipes_dir(&self) -> PathBuf {
         self.config_dir.join("recipes")
     }
 
-    pub fn engines_dir(&self) -> PathBuf {
+    pub(crate) fn engines_dir(&self) -> PathBuf {
         self.data_dir.join("engines")
     }
 
-    pub fn engines_wine_dir(&self) -> PathBuf {
+    pub(crate) fn engines_wine_dir(&self) -> PathBuf {
         self.engines_dir().join("wine")
     }
 
-    pub fn engines_dxmt_dir(&self) -> PathBuf {
+    pub(crate) fn engines_dxmt_dir(&self) -> PathBuf {
         self.engines_dir().join("dxmt")
     }
 
-    pub fn engines_d3dmetal_dir(&self) -> PathBuf {
+    pub(crate) fn engines_d3dmetal_dir(&self) -> PathBuf {
         self.engines_dir().join("d3dmetal")
     }
 
-    pub fn runtimes_dir(&self) -> PathBuf {
+    pub(crate) fn runtimes_dir(&self) -> PathBuf {
         self.data_dir.join("runtimes")
     }
 
-    pub fn base_prefixes_dir(&self) -> PathBuf {
+    pub(crate) fn base_prefixes_dir(&self) -> PathBuf {
         self.data_dir.join("base_prefixes")
     }
 
-    pub fn prefixes_dir(&self) -> PathBuf {
+    pub(crate) fn prefixes_dir(&self) -> PathBuf {
         self.data_dir.join("prefixes")
     }
 
-    pub fn game_prefix_dir(&self, game_id: &str) -> PathBuf {
+    pub(crate) fn game_prefix_dir(&self, game_id: &str) -> PathBuf {
         self.prefixes_dir().join(game_id)
     }
 
-    pub fn game_snapshots_dir(&self, game_id: &str) -> PathBuf {
+    pub(crate) fn game_snapshots_dir(&self, game_id: &str) -> PathBuf {
         self.game_prefix_dir(game_id).join("snapshots")
     }
 
-    pub fn game_snapshot_dir(&self, game_id: &str, snapshot_id: &str) -> PathBuf {
+    pub(crate) fn game_snapshot_dir(&self, game_id: &str, snapshot_id: &str) -> PathBuf {
         self.game_snapshots_dir(game_id).join(snapshot_id)
     }
 
-    pub fn downloads_dir(&self) -> PathBuf {
+    pub(crate) fn downloads_dir(&self) -> PathBuf {
         self.cache_dir.join("downloads")
     }
 
-    pub fn dxmt_cache_dir(&self) -> PathBuf {
+    pub(crate) fn dxmt_cache_dir(&self) -> PathBuf {
         self.cache_dir.join("dxmt-cache")
     }
 
-    pub fn logs_dir(&self) -> PathBuf {
+    pub(crate) fn logs_dir(&self) -> PathBuf {
         self.cache_dir.join("logs")
     }
 
-    pub fn tmp_dir(&self) -> PathBuf {
+    pub(crate) fn tmp_dir(&self) -> PathBuf {
         self.cache_dir.join("tmp")
     }
 
-    pub fn tools_dir(&self) -> PathBuf {
+    pub(crate) fn tools_dir(&self) -> PathBuf {
         self.cache_dir.join("tools")
     }
 
@@ -158,15 +158,15 @@ impl PhotonPaths {
         self.tools_dir().join("winetricks")
     }
 
-    pub fn community_cache_dir(&self) -> PathBuf {
+    pub(crate) fn community_cache_dir(&self) -> PathBuf {
         self.cache_dir.join("community")
     }
 
-    pub fn community_index_file(&self) -> PathBuf {
+    pub(crate) fn community_index_file(&self) -> PathBuf {
         self.community_cache_dir().join("index.toml")
     }
 
-    pub fn community_source_file(&self) -> PathBuf {
+    pub(crate) fn community_source_file(&self) -> PathBuf {
         self.community_cache_dir().join("source.toml")
     }
 
@@ -213,7 +213,7 @@ impl PhotonPaths {
 }
 
 #[cfg(target_os = "macos")]
-pub fn apply_tm_exclusion(path: &Path) -> Result<()> {
+pub(crate) fn apply_tm_exclusion(path: &Path) -> Result<()> {
     let output = match std::process::Command::new("/usr/bin/xattr")
         .args(["-w", TM_EXCLUDE_ATTR, TM_EXCLUDE_PLIST])
         .arg(path)
@@ -243,7 +243,7 @@ pub fn apply_tm_exclusion(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn absolutize_if_relative(path: &Path) -> Result<PathBuf> {
+pub(crate) fn absolutize_if_relative(path: &Path) -> Result<PathBuf> {
     if path.is_absolute() {
         Ok(path.to_path_buf())
     } else {
@@ -255,7 +255,7 @@ pub fn absolutize_if_relative(path: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn apply_tm_exclusion(_path: &Path) -> Result<()> {
+pub(crate) fn apply_tm_exclusion(_path: &Path) -> Result<()> {
     Ok(())
 }
 

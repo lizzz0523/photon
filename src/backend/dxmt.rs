@@ -9,13 +9,13 @@ use crate::error::{PhotonError, Result};
 use crate::paths::PhotonPaths;
 use crate::recipe::PrefixArch;
 
-pub struct DxmtBackend {
+pub(crate) struct DxmtBackend {
     version: String,
     dxmt_root: PathBuf,
 }
 
 impl DxmtBackend {
-    pub fn new(version: String, dxmt_root: PathBuf) -> Self {
+    pub(crate) fn new(version: String, dxmt_root: PathBuf) -> Self {
         Self { version, dxmt_root }
     }
 }

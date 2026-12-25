@@ -20,9 +20,9 @@ use crate::engine::{
 use crate::error::{PhotonError, Result};
 use crate::paths::PhotonPaths;
 
-pub const DEFAULT_WORKERS: usize = 4;
-pub const DEFAULT_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
-pub const DEFAULT_MAX_RETRIES: usize = 8;
+pub(crate) const DEFAULT_WORKERS: usize = 4;
+const DEFAULT_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
+const DEFAULT_MAX_RETRIES: usize = 8;
 const CHUNK_META_FILE: &str = ".chunk-meta.toml";
 
 #[derive(Debug, Clone)]
@@ -62,14 +62,14 @@ pub struct DownloadOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstallSummary {
-    pub kind: EngineKind,
-    pub id: String,
-    pub version: String,
-    pub sha256: String,
-    pub archive_path: PathBuf,
-    pub reused_cache: bool,
-    pub used_chunked: bool,
+pub(crate) struct InstallSummary {
+    pub(crate) kind: EngineKind,
+    pub(crate) id: String,
+    pub(crate) version: String,
+    pub(crate) sha256: String,
+    pub(crate) archive_path: PathBuf,
+    pub(crate) reused_cache: bool,
+    pub(crate) used_chunked: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -151,9 +151,9 @@ fn is_retryable_status(status: u16) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ParsedContentRange {
-    pub start: u64,
-    pub end: u64,
-    pub total: Option<u64>,
+    start: u64,
+    end: u64,
+    total: Option<u64>,
 }
 
 fn parse_content_range_header(header_val: &str) -> Option<ParsedContentRange> {
@@ -1200,7 +1200,7 @@ fn verify_extracted_symlinks_within(extract_dir: &Path) -> Result<()> {
     walk(extract_dir, extract_dir)
 }
 
-pub fn install_engine(
+pub(crate) fn install_engine(
     paths: &PhotonPaths,
     kind: EngineKind,
     id: &str,

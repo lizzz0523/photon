@@ -8,17 +8,17 @@ use crate::error::{PhotonError, Result};
 use crate::paths::{PhotonPaths, apply_tm_exclusion};
 
 #[derive(Debug, Clone, Copy, Default)]
-pub struct CacheCleanOptions {
-    pub downloads: bool,
-    pub dxmt: bool,
-    pub logs: bool,
-    pub overlays: bool,
+pub(crate) struct CacheCleanOptions {
+    pub(crate) downloads: bool,
+    pub(crate) dxmt: bool,
+    pub(crate) logs: bool,
+    pub(crate) overlays: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CacheCleanReport {
-    pub removed_entries: usize,
-    pub freed_bytes: u64,
+pub(crate) struct CacheCleanReport {
+    pub(crate) removed_entries: usize,
+    pub(crate) freed_bytes: u64,
 }
 
 fn dir_size_no_follow(path: &Path) -> u64 {
@@ -82,7 +82,7 @@ fn clean_dir_contents(dir: &Path, apply_tm: bool) -> Result<CacheCleanReport> {
     Ok(report)
 }
 
-pub fn clean_cache(paths: &PhotonPaths, opts: CacheCleanOptions) -> Result<CacheCleanReport> {
+pub(crate) fn clean_cache(paths: &PhotonPaths, opts: CacheCleanOptions) -> Result<CacheCleanReport> {
     let mut total = CacheCleanReport::default();
 
     let targets = [

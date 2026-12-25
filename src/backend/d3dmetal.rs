@@ -13,7 +13,7 @@ use crate::error::{PhotonError, Result};
 use crate::paths::PhotonPaths;
 use crate::recipe::PrefixArch;
 
-pub struct D3dMetalBackend {
+pub(crate) struct D3dMetalBackend {
     engine: D3dMetalEngine,
 }
 
@@ -80,7 +80,7 @@ struct ResolvedUnixLib {
 }
 
 impl D3dMetalBackend {
-    pub fn new(engine: D3dMetalEngine) -> Self {
+    pub(crate) fn new(engine: D3dMetalEngine) -> Self {
         Self { engine }
     }
 

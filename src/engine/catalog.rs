@@ -1,17 +1,17 @@
 use crate::engine::EngineKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CatalogEntry {
-    pub id: &'static str,
-    pub kind: EngineKind,
-    pub version: &'static str,
-    pub url: &'static str,
-    pub expected_size: u64,
-    pub sha256: &'static str,
-    pub description: &'static str,
+pub(crate) struct CatalogEntry {
+    pub(crate) id: &'static str,
+    pub(crate) kind: EngineKind,
+    pub(crate) version: &'static str,
+    pub(crate) url: &'static str,
+    pub(crate) expected_size: u64,
+    pub(crate) sha256: &'static str,
+    pub(crate) description: &'static str,
 }
 
-pub const VERIFIED_CATALOG: &[CatalogEntry] = &[
+const VERIFIED_CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         id: "sikarugir-10.0_8",
         kind: EngineKind::Wine,
@@ -41,13 +41,13 @@ pub const VERIFIED_CATALOG: &[CatalogEntry] = &[
     },
 ];
 
-pub fn find_catalog_entry(kind: EngineKind, id: &str) -> Option<&'static CatalogEntry> {
+pub(super) fn find_catalog_entry(kind: EngineKind, id: &str) -> Option<&'static CatalogEntry> {
     VERIFIED_CATALOG
         .iter()
         .find(|entry| entry.kind == kind && entry.id == id)
 }
 
-pub fn list_catalog(kind: Option<EngineKind>) -> Vec<&'static CatalogEntry> {
+pub(crate) fn list_catalog(kind: Option<EngineKind>) -> Vec<&'static CatalogEntry> {
     VERIFIED_CATALOG
         .iter()
         .filter(|entry| kind.is_none_or(|k| entry.kind == k))

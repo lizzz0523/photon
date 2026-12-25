@@ -13,16 +13,16 @@ use crate::paths::{PhotonPaths, apply_tm_exclusion};
 use crate::prefix::{PREFIX_MANIFEST, PrefixMetadata};
 use crate::recipe::{validate_game_id, validate_id};
 
-pub const SNAPSHOT_MANIFEST: &str = "snapshot.toml";
+pub(super) const SNAPSHOT_MANIFEST: &str = "snapshot.toml";
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct SnapshotMetadata {
-    pub id: String,
-    pub game_id: String,
-    pub created_at_unix: u64,
+pub(crate) struct SnapshotMetadata {
+    pub(crate) id: String,
+    pub(crate) game_id: String,
+    pub(crate) created_at_unix: u64,
     #[serde(default)]
-    pub note: Option<String>,
-    pub prefix: PrefixMetadata,
+    pub(crate) note: Option<String>,
+    pub(crate) prefix: PrefixMetadata,
 }
 
 fn validate_snapshot_id(id: &str) -> Result<()> {
@@ -40,7 +40,7 @@ fn now_unix_secs_and_ms() -> (u64, u128) {
     (dur.as_secs(), dur.as_millis())
 }
 
-pub(crate) fn allocate_auto_snapshot_id(
+pub(super) fn allocate_auto_snapshot_id(
     paths: &PhotonPaths,
     game_id: &str,
     prefix: &str,
@@ -64,7 +64,7 @@ pub(crate) fn allocate_auto_snapshot_id(
     ms_base
 }
 
-pub fn create_snapshot(
+pub(crate) fn create_snapshot(
     paths: &PhotonPaths,
     game_id: &str,
     snapshot_id: Option<&str>,
@@ -155,7 +155,7 @@ pub fn create_snapshot(
     Ok(meta)
 }
 
-pub fn list_snapshots(paths: &PhotonPaths, game_id: &str) -> Result<Vec<SnapshotMetadata>> {
+pub(crate) fn list_snapshots(paths: &PhotonPaths, game_id: &str) -> Result<Vec<SnapshotMetadata>> {
     validate_game_id(game_id)?;
     let snapshots_dir = paths.game_snapshots_dir(game_id);
     if !snapshots_dir.is_dir() {
@@ -190,7 +190,7 @@ pub fn list_snapshots(paths: &PhotonPaths, game_id: &str) -> Result<Vec<Snapshot
     Ok(items)
 }
 
-pub fn restore_snapshot(
+pub(crate) fn restore_snapshot(
     paths: &PhotonPaths,
     game_id: &str,
     snapshot_id: &str,
@@ -292,7 +292,7 @@ pub fn restore_snapshot(
     Ok(meta)
 }
 
-pub fn remove_snapshot(paths: &PhotonPaths, game_id: &str, snapshot_id: &str) -> Result<()> {
+pub(crate) fn remove_snapshot(paths: &PhotonPaths, game_id: &str, snapshot_id: &str) -> Result<()> {
     validate_game_id(game_id)?;
     validate_snapshot_id(snapshot_id)?;
 

@@ -14,19 +14,19 @@ use crate::prefix::{
 use crate::recipe::{dll_override_to_registry_value, parse_dll_override_pairs};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AppDefaultEntry {
-    pub exe: String,
-    pub dll: String,
-    pub reg_mode: String,
+pub(crate) struct AppDefaultEntry {
+    pub(crate) exe: String,
+    pub(crate) dll: String,
+    pub(crate) reg_mode: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AppDefaultsSyncResult {
-    pub managed_app_defaults: BTreeMap<String, Vec<String>>,
-    pub managed_global_dll_overrides: Vec<String>,
+pub(super) struct AppDefaultsSyncResult {
+    pub(super) managed_app_defaults: BTreeMap<String, Vec<String>>,
+    pub(super) managed_global_dll_overrides: Vec<String>,
 }
 
-pub fn normalize_dll_name(raw: &str) -> String {
+pub(crate) fn normalize_dll_name(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     lower.strip_suffix(".dll").unwrap_or(&lower).to_string()
 }
@@ -40,7 +40,7 @@ fn unquote_reg_sz(raw: &str) -> String {
     }
 }
 
-pub fn expand_app_defaults(overrides: &BTreeMap<String, String>) -> Result<Vec<AppDefaultEntry>> {
+pub(crate) fn expand_app_defaults(overrides: &BTreeMap<String, String>) -> Result<Vec<AppDefaultEntry>> {
     // Deduplicate case-insensitively on (exe, dll) with deterministic sorting.
     let mut map: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
     for (exe, spec) in overrides {
@@ -59,7 +59,7 @@ pub fn expand_app_defaults(overrides: &BTreeMap<String, String>) -> Result<Vec<A
         .collect())
 }
 
-pub fn user_reg_has_appdefault(
+pub(super) fn user_reg_has_appdefault(
     prefix_dir: &Path,
     exe: &str,
     dll: &str,
@@ -70,7 +70,7 @@ pub fn user_reg_has_appdefault(
     Ok(val.is_some_and(|raw| unquote_reg_sz(&raw).eq_ignore_ascii_case(expected_mode.trim())))
 }
 
-pub fn user_reg_has_global_dll_override(
+pub(super) fn user_reg_has_global_dll_override(
     prefix_dir: &Path,
     dll: &str,
     expected_mode: &str,
@@ -83,7 +83,7 @@ pub fn user_reg_has_global_dll_override(
     Ok(val.is_some_and(|raw| unquote_reg_sz(&raw).eq_ignore_ascii_case(expected_mode.trim())))
 }
 
-pub fn stale_app_default_keys(
+fn stale_app_default_keys(
     previously_managed: &BTreeMap<String, Vec<String>>,
     desired: &[AppDefaultEntry],
 ) -> Vec<(String, String)> {
@@ -104,7 +104,7 @@ pub fn stale_app_default_keys(
     stale
 }
 
-pub fn sync_app_defaults(
+pub(super) fn sync_app_defaults(
     overlay: &OverlayRuntime,
     prefix_dir: &Path,
     paths: &PhotonPaths,

@@ -36,7 +36,7 @@ fn section_matches(header: &str, target_section: &str) -> bool {
     normalize_reg_path(inner) == normalize_reg_path(target_section)
 }
 
-pub const MACOS_CJK_FONT_CANDIDATES: &[&str] = &[
+const MACOS_CJK_FONT_CANDIDATES: &[&str] = &[
     "STHeiti",
     "STSong",
     "PingFang SC",
@@ -44,7 +44,7 @@ pub const MACOS_CJK_FONT_CANDIDATES: &[&str] = &[
     "Arial Unicode MS",
 ];
 
-pub const CJK_REPLACEMENT_TARGETS: &[&str] = &[
+const CJK_REPLACEMENT_TARGETS: &[&str] = &[
     "SimSun",
     "NSimSun",
     "SimHei",
@@ -98,7 +98,7 @@ fn read_reg_file_value(
 /// Read a raw value from `<prefix_dir>/user.reg` within a specific registry section.
 /// Matches both section path (normalizing `\\` vs `\`) and quoted value name case-insensitively.
 /// Uses last-writer-wins semantics when duplicate keys appear in a section.
-pub fn read_reg_value(
+pub(super) fn read_reg_value(
     prefix_dir: &Path,
     section: &str,
     value_name: &str,
@@ -119,7 +119,7 @@ fn ensure_user_reg_not_symlink(prefix_dir: &Path) -> Result<()> {
 
 /// Detect the first available macOS CJK font registered in `<prefix_dir>/system.reg`.
 /// Ignores `@`-prefixed vertical font keys and prefers ASCII CoreText family names.
-pub fn detect_macos_cjk_font(prefix_dir: &Path) -> Result<Option<&'static str>> {
+fn detect_macos_cjk_font(prefix_dir: &Path) -> Result<Option<&'static str>> {
     const TT_SUFFIX: &[u8] = b" (truetype)";
     let reg_path = prefix_dir.join("system.reg");
     if !fs::symlink_metadata(&reg_path).is_ok_and(|m| m.is_file()) {
@@ -187,7 +187,7 @@ fn has_non_empty_reg_value(prefix_dir: &Path, section: &str, value_name: &str) -
 /// fonts to an available macOS CJK font from `system.reg`.
 /// Respects any existing non-empty user override and makes zero `wine reg` calls when all
 /// targets are already configured or no candidate font is present.
-pub fn ensure_macos_cjk_font_replacements(
+pub(super) fn ensure_macos_cjk_font_replacements(
     overlay: &OverlayRuntime,
     prefix_dir: &Path,
     paths: &PhotonPaths,
@@ -259,14 +259,14 @@ pub fn ensure_macos_cjk_font_replacements(
     Ok(Some(font))
 }
 
-pub fn user_reg_has_crash_dialog_disabled(prefix_dir: &Path) -> Result<bool> {
+fn user_reg_has_crash_dialog_disabled(prefix_dir: &Path) -> Result<bool> {
     Ok(
         read_reg_value(prefix_dir, r"Software\Wine\WineDbg", "ShowCrashDialog")?
             .is_some_and(|v| v.eq_ignore_ascii_case("dword:00000000")),
     )
 }
 
-pub fn ensure_crash_dialog_disabled(
+pub(super) fn ensure_crash_dialog_disabled(
     overlay: &OverlayRuntime,
     prefix_dir: &Path,
     paths: &PhotonPaths,

@@ -1,3 +1,5 @@
+#![warn(dead_code_pub_in_binary)]
+
 use std::process::ExitCode;
 
 use tracing_subscriber::EnvFilter;
@@ -9,7 +11,7 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .try_init();
 
-    match photon::cli::run() {
+    match photon::run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");

@@ -17,19 +17,19 @@ use crate::prefix::snapshot::{allocate_auto_snapshot_id, create_snapshot};
 use crate::prefix::{HEADLESS_DLL_OVERRIDES, PREFIX_MANIFEST, PrefixMetadata, kill_wineserver};
 use crate::recipe::{PrefixArch, validate_dep_name, validate_game_id};
 
-pub const WINETRICKS_VERSION: &str = "20260125";
-pub const WINETRICKS_URL: &str =
+pub(crate) const WINETRICKS_VERSION: &str = "20260125";
+const WINETRICKS_URL: &str =
     "https://raw.githubusercontent.com/Winetricks/winetricks/20260125/src/winetricks";
-pub const WINETRICKS_SHA256: &str =
+pub(crate) const WINETRICKS_SHA256: &str =
     "431f82fc74000e6c864409f1d8fb495d696c03928808e3e8acffc45179312a7b";
 
 #[derive(Debug, Clone)]
-pub struct DepsOptions {
-    pub auto_snapshot: bool,
-    pub winetricks_url: Option<String>,
-    pub winetricks_sha256: Option<String>,
-    pub use_proxy: bool,
-    pub timeout_secs: u64,
+pub(crate) struct DepsOptions {
+    pub(crate) auto_snapshot: bool,
+    pub(crate) winetricks_url: Option<String>,
+    pub(crate) winetricks_sha256: Option<String>,
+    pub(crate) use_proxy: bool,
+    pub(crate) timeout_secs: u64,
 }
 
 impl Default for DepsOptions {
@@ -45,10 +45,10 @@ impl Default for DepsOptions {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DepsInstallResult {
-    pub installed_now: Vec<String>,
-    pub already_installed: Vec<String>,
-    pub snapshot_id: Option<String>,
+pub(crate) struct DepsInstallResult {
+    pub(crate) installed_now: Vec<String>,
+    pub(crate) already_installed: Vec<String>,
+    pub(crate) snapshot_id: Option<String>,
 }
 
 pub fn ensure_winetricks(
@@ -138,7 +138,7 @@ fn ensure_executable(_path: &Path) -> Result<()> {
 }
 
 /// Compute ordered, deduplicated dependencies not yet recorded in `installed` (case-insensitive).
-pub fn pending_deps(desired: &[String], installed: &[String]) -> Vec<String> {
+fn pending_deps(desired: &[String], installed: &[String]) -> Vec<String> {
     let mut seen: HashSet<String> = installed
         .iter()
         .map(|d| d.trim().to_ascii_lowercase())
@@ -155,7 +155,7 @@ pub fn pending_deps(desired: &[String], installed: &[String]) -> Vec<String> {
 }
 
 /// Pure-std check for an executable on `$PATH` (zero subprocess spawn).
-pub fn check_host_tool(name: &str) -> bool {
+pub(crate) fn check_host_tool(name: &str) -> bool {
     let Some(path_var) = env::var_os("PATH") else {
         return false;
     };
@@ -338,7 +338,7 @@ fn run_dep_with_log(
     }
 }
 
-pub fn install_deps(
+pub(crate) fn install_deps(
     paths: &PhotonPaths,
     overlay: &OverlayRuntime,
     game_id: &str,

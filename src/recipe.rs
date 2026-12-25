@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{PhotonError, Result};
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub(crate) const SCHEMA_VERSION: u32 = 1;
 
-pub const PROTECTED_ENV_KEYS: [&str; 13] = [
+const PROTECTED_ENV_KEYS: [&str; 13] = [
     "WINEPREFIX",
     "TMPDIR",
     "XDG_CONFIG_HOME",
@@ -25,41 +25,41 @@ pub const PROTECTED_ENV_KEYS: [&str; 13] = [
 ];
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct Recipe {
-    pub schema_version: u32,
-    pub game: GameConfig,
-    pub engine: EngineConfig,
-    pub graphics: GraphicsConfig,
+pub(crate) struct Recipe {
+    pub(crate) schema_version: u32,
+    pub(crate) game: GameConfig,
+    pub(crate) engine: EngineConfig,
+    pub(crate) graphics: GraphicsConfig,
     #[serde(default)]
-    pub prefix: PrefixConfig,
+    pub(crate) prefix: PrefixConfig,
     #[serde(default)]
-    pub env: BTreeMap<String, String>,
+    pub(crate) env: BTreeMap<String, String>,
     #[serde(default)]
-    pub process_overrides: ProcessOverrides,
+    pub(crate) process_overrides: ProcessOverrides,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct GameConfig {
-    pub id: String,
+pub(crate) struct GameConfig {
+    pub(crate) id: String,
     #[serde(default)]
-    pub name: Option<String>,
-    pub exe: String,
+    pub(crate) name: Option<String>,
+    pub(crate) exe: String,
     #[serde(default)]
-    pub args: Vec<String>,
+    pub(crate) args: Vec<String>,
     #[serde(default)]
-    pub workdir: Option<String>,
+    pub(crate) workdir: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct EngineConfig {
-    pub wine: String,
+pub(crate) struct EngineConfig {
+    pub(crate) wine: String,
     #[serde(default)]
-    pub sync: SyncMode,
+    pub(crate) sync: SyncMode,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum SyncMode {
+pub(crate) enum SyncMode {
     #[default]
     Auto,
     Msync,
@@ -68,7 +68,7 @@ pub enum SyncMode {
 }
 
 impl SyncMode {
-    pub fn as_str(&self) -> &'static str {
+    pub(crate) fn as_str(&self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Msync => "msync",
@@ -79,24 +79,24 @@ impl SyncMode {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct GraphicsConfig {
-    pub backend: GraphicsBackendKind,
+pub(crate) struct GraphicsConfig {
+    pub(crate) backend: GraphicsBackendKind,
     #[serde(default)]
-    pub version: Option<String>,
+    pub(crate) version: Option<String>,
     #[serde(default)]
-    pub hud: bool,
+    pub(crate) hud: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum GraphicsBackendKind {
+pub(crate) enum GraphicsBackendKind {
     Dxmt,
     D3dmetal,
     Builtin,
 }
 
 impl GraphicsBackendKind {
-    pub fn as_str(&self) -> &'static str {
+    pub(crate) fn as_str(&self) -> &'static str {
         match self {
             Self::Dxmt => "dxmt",
             Self::D3dmetal => "d3dmetal",
@@ -106,27 +106,27 @@ impl GraphicsBackendKind {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct PrefixConfig {
+pub(crate) struct PrefixConfig {
     #[serde(default)]
-    pub arch: PrefixArch,
+    pub(crate) arch: PrefixArch,
     #[serde(default)]
-    pub mode: PrefixMode,
+    pub(crate) mode: PrefixMode,
     #[serde(default)]
-    pub headless_safe: bool,
+    pub(crate) headless_safe: bool,
     #[serde(default)]
-    pub deps: Vec<String>,
+    pub(crate) deps: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum PrefixArch {
+pub(crate) enum PrefixArch {
     #[default]
     Win64,
     Wow64,
 }
 
 impl PrefixArch {
-    pub fn as_str(&self) -> &'static str {
+    pub(crate) fn as_str(&self) -> &'static str {
         match self {
             Self::Win64 => "win64",
             Self::Wow64 => "wow64",
@@ -136,14 +136,14 @@ impl PrefixArch {
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum PrefixMode {
+pub(crate) enum PrefixMode {
     #[default]
     Exclusive,
     Shared,
 }
 
 impl PrefixMode {
-    pub fn as_str(&self) -> &'static str {
+    pub(crate) fn as_str(&self) -> &'static str {
         match self {
             Self::Exclusive => "exclusive",
             Self::Shared => "shared",
@@ -152,15 +152,15 @@ impl PrefixMode {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ProcessOverrides {
+pub(crate) struct ProcessOverrides {
     #[serde(default)]
-    pub args: BTreeMap<String, Vec<String>>,
+    pub(crate) args: BTreeMap<String, Vec<String>>,
     #[serde(default)]
-    pub dll_overrides: BTreeMap<String, String>,
+    pub(crate) dll_overrides: BTreeMap<String, String>,
 }
 
 impl Recipe {
-    pub fn parse_toml(input: &str) -> Result<Self> {
+    pub(crate) fn parse_toml(input: &str) -> Result<Self> {
         let recipe: Self = toml::from_str(input).map_err(|e| {
             let mut msg = e.to_string();
             if input.contains("[meta]") && input.contains("exe_rel") {
@@ -174,7 +174,7 @@ impl Recipe {
         Ok(recipe)
     }
 
-    pub fn from_file(path: &Path) -> Result<Self> {
+    pub(crate) fn from_file(path: &Path) -> Result<Self> {
         let content = fs::read_to_string(path).map_err(|source| PhotonError::Io {
             path: path.to_path_buf(),
             source,
@@ -182,7 +182,7 @@ impl Recipe {
         Self::parse_toml(&content)
     }
 
-    pub fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(PhotonError::UnsupportedSchemaVersion {
                 expected: SCHEMA_VERSION,
@@ -284,7 +284,7 @@ impl Recipe {
     }
 }
 
-pub fn validate_dep_name(dep: &str) -> Result<()> {
+pub(crate) fn validate_dep_name(dep: &str) -> Result<()> {
     let valid_len = !dep.is_empty() && dep.len() <= 64;
     let valid_chars = dep
         .bytes()
@@ -301,7 +301,7 @@ pub fn validate_dep_name(dep: &str) -> Result<()> {
     }
 }
 
-pub fn validate_exe_name(name: &str) -> Result<()> {
+fn validate_exe_name(name: &str) -> Result<()> {
     let valid_len = !name.is_empty() && name.len() <= 128;
     let has_forbidden = name.contains('/')
         || name.contains('\\')
@@ -319,7 +319,7 @@ pub fn validate_exe_name(name: &str) -> Result<()> {
     }
 }
 
-pub fn dll_override_to_registry_value(mode: &str) -> Result<&'static str> {
+pub(crate) fn dll_override_to_registry_value(mode: &str) -> Result<&'static str> {
     match mode.trim().to_ascii_lowercase().as_str() {
         "n" | "native" => Ok("native"),
         "b" | "builtin" => Ok("builtin"),
@@ -332,7 +332,7 @@ pub fn dll_override_to_registry_value(mode: &str) -> Result<&'static str> {
     }
 }
 
-pub fn parse_dll_override_pairs(spec: &str) -> Result<Vec<(String, String)>> {
+pub(crate) fn parse_dll_override_pairs(spec: &str) -> Result<Vec<(String, String)>> {
     let mut pairs = Vec::new();
     for segment in spec.split(';') {
         let segment = segment.trim();
@@ -366,7 +366,7 @@ pub fn parse_dll_override_pairs(spec: &str) -> Result<Vec<(String, String)>> {
 }
 
 /// Shared safe identifier validator for game IDs, engine IDs, and backend versions.
-pub fn validate_id(id: &str) -> bool {
+pub(crate) fn validate_id(id: &str) -> bool {
     let valid_len = !id.is_empty() && id.len() <= 64;
     let valid_chars = id
         .bytes()
@@ -377,7 +377,7 @@ pub fn validate_id(id: &str) -> bool {
     valid_len && valid_chars && safe_prefix && safe_dots
 }
 
-pub fn validate_game_id(id: &str) -> Result<()> {
+pub(crate) fn validate_game_id(id: &str) -> Result<()> {
     if validate_id(id) {
         Ok(())
     } else {
@@ -390,7 +390,7 @@ pub fn validate_game_id(id: &str) -> Result<()> {
 /// Supports semicolon-separated entries and comma-separated DLL lists
 /// (e.g. `d3d11,d3d10core,dxgi=n,b`). User entries override base entries per DLL.
 /// Output is deterministically sorted by DLL name via `BTreeMap`.
-pub fn merge_dll_overrides(base: &[(&str, &str)], user_override: Option<&str>) -> String {
+pub(crate) fn merge_dll_overrides(base: &[(&str, &str)], user_override: Option<&str>) -> String {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
 
     for (dll, mode) in base {

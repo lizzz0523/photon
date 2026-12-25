@@ -32,7 +32,7 @@ use crate::recipe::Recipe;
 use crate::runner::{RunOptions, install_signal_handler, run_recipe};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tab {
+enum Tab {
     Recipes,
     Engines,
     Snapshots,
@@ -40,9 +40,9 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Recipes, Tab::Engines, Tab::Snapshots, Tab::Doctor];
+    const ALL: [Tab; 4] = [Tab::Recipes, Tab::Engines, Tab::Snapshots, Tab::Doctor];
 
-    pub fn title(self) -> &'static str {
+    fn title(self) -> &'static str {
         match self {
             Self::Recipes => "1: Recipes",
             Self::Engines => "2: Engines",
@@ -51,7 +51,7 @@ impl Tab {
         }
     }
 
-    pub fn index(self) -> usize {
+    fn index(self) -> usize {
         match self {
             Self::Recipes => 0,
             Self::Engines => 1,
@@ -60,17 +60,17 @@ impl Tab {
         }
     }
 
-    pub fn next(self) -> Self {
+    fn next(self) -> Self {
         Self::ALL[(self.index() + 1) % Self::ALL.len()]
     }
 
-    pub fn prev(self) -> Self {
+    fn prev(self) -> Self {
         Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HudOverride {
+enum HudOverride {
     #[default]
     Auto,
     On,
@@ -78,7 +78,7 @@ pub enum HudOverride {
 }
 
 impl HudOverride {
-    pub fn cycle(self) -> Self {
+    fn cycle(self) -> Self {
         match self {
             Self::Auto => Self::On,
             Self::On => Self::Off,
@@ -86,7 +86,7 @@ impl HudOverride {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::On => "on",
@@ -94,7 +94,7 @@ impl HudOverride {
         }
     }
 
-    pub fn to_opt_bool(self) -> Option<bool> {
+    fn to_opt_bool(self) -> Option<bool> {
         match self {
             Self::Auto => None,
             Self::On => Some(true),
@@ -104,13 +104,13 @@ impl HudOverride {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfirmAction {
+enum ConfirmAction {
     RestoreSnapshot { game_id: String, snapshot_id: String },
     DeleteSnapshot { game_id: String, snapshot_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TuiAction {
+enum TuiAction {
     None,
     Quit,
     Refresh,
@@ -123,27 +123,27 @@ pub enum TuiAction {
 }
 
 #[derive(Debug, Clone)]
-pub struct AppState {
-    pub path_label: String,
-    pub tab: Tab,
-    pub recipes: Vec<(PathBuf, Recipe)>,
-    pub recipe_idx: usize,
-    pub wines: Vec<WineEngine>,
-    pub dxmts: Vec<DxmtEngine>,
-    pub d3dmetals: Vec<D3dMetalEngine>,
-    pub catalog: Vec<&'static CatalogEntry>,
-    pub snapshots: Vec<SnapshotMetadata>,
-    pub snapshot_idx: usize,
-    pub doctor: DoctorReport,
-    pub hud_override: HudOverride,
-    pub status: String,
-    pub show_help: bool,
-    pub pending_confirm: Option<ConfirmAction>,
-    pub should_quit: bool,
+struct AppState {
+    path_label: String,
+    tab: Tab,
+    recipes: Vec<(PathBuf, Recipe)>,
+    recipe_idx: usize,
+    wines: Vec<WineEngine>,
+    dxmts: Vec<DxmtEngine>,
+    d3dmetals: Vec<D3dMetalEngine>,
+    catalog: Vec<&'static CatalogEntry>,
+    snapshots: Vec<SnapshotMetadata>,
+    snapshot_idx: usize,
+    doctor: DoctorReport,
+    hud_override: HudOverride,
+    status: String,
+    show_help: bool,
+    pending_confirm: Option<ConfirmAction>,
+    should_quit: bool,
 }
 
 impl AppState {
-    pub fn empty(path_label: String) -> Self {
+    fn empty(path_label: String) -> Self {
         Self {
             path_label,
             tab: Tab::Recipes,
@@ -164,7 +164,7 @@ impl AppState {
         }
     }
 
-    pub fn load(paths: &PhotonPaths) -> Self {
+    fn load(paths: &PhotonPaths) -> Self {
         let mode_label = match &paths.mode {
             PathMode::PhotonHome(p) => format!("PHOTON_HOME={}", p.display()),
             PathMode::Xdg => format!("XDG={}", paths.data_dir.display()),
@@ -174,7 +174,7 @@ impl AppState {
         state
     }
 
-    pub fn refresh(&mut self, paths: &PhotonPaths) {
+    fn refresh(&mut self, paths: &PhotonPaths) {
         let mut warnings = Vec::new();
 
         match list_local_recipes(paths) {
@@ -228,15 +228,15 @@ impl AppState {
         clamp_index(&mut self.snapshot_idx, self.snapshots.len());
     }
 
-    pub fn selected_recipe(&self) -> Option<&(PathBuf, Recipe)> {
+    fn selected_recipe(&self) -> Option<&(PathBuf, Recipe)> {
         self.recipes.get(self.recipe_idx)
     }
 
-    pub fn selected_snapshot(&self) -> Option<&SnapshotMetadata> {
+    fn selected_snapshot(&self) -> Option<&SnapshotMetadata> {
         self.snapshots.get(self.snapshot_idx)
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) -> TuiAction {
+    fn handle_key(&mut self, key: KeyEvent) -> TuiAction {
         if key.kind == KeyEventKind::Release {
             return TuiAction::None;
         }
@@ -467,7 +467,7 @@ fn clamp_index(idx: &mut usize, len: usize) {
 }
 
 /// Pure rendering function — testable deterministically with `ratatui::backend::TestBackend`.
-pub fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
+fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
     let footer_height = if state.show_help { 4 } else { 2 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -802,7 +802,7 @@ impl Drop for TerminalGuard {
     }
 }
 
-pub fn run_tui(paths: &PhotonPaths) -> Result<()> {
+pub(crate) fn run_tui(paths: &PhotonPaths) -> Result<()> {
     let signal_flag = install_signal_handler();
     signal_flag.store(false, Ordering::SeqCst);
 

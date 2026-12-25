@@ -8,14 +8,14 @@ use crate::engine::{ENGINE_MANIFEST, load_d3dmetal_engine, load_dxmt_engine, loa
 use crate::paths::PhotonPaths;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CheckStatus {
+pub(crate) enum CheckStatus {
     Pass,
     Warn,
     Fail,
 }
 
 impl CheckStatus {
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Pass => "PASS",
             Self::Warn => "WARN",
@@ -25,23 +25,23 @@ impl CheckStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckItem {
-    pub name: &'static str,
-    pub status: CheckStatus,
-    pub detail: String,
+pub(crate) struct CheckItem {
+    pub(crate) name: &'static str,
+    pub(crate) status: CheckStatus,
+    pub(crate) detail: String,
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct DoctorReport {
-    pub checks: Vec<CheckItem>,
+pub(crate) struct DoctorReport {
+    pub(crate) checks: Vec<CheckItem>,
 }
 
 impl DoctorReport {
-    pub fn has_failures(&self) -> bool {
+    pub(crate) fn has_failures(&self) -> bool {
         self.checks.iter().any(|c| c.status == CheckStatus::Fail)
     }
 
-    pub fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         let mut out = String::new();
         for check in &self.checks {
             out.push_str(&format!(
@@ -55,7 +55,7 @@ impl DoctorReport {
     }
 }
 
-pub fn run_doctor(paths: &PhotonPaths) -> DoctorReport {
+pub(crate) fn run_doctor(paths: &PhotonPaths) -> DoctorReport {
     let mut checks = Vec::new();
 
     checks.push(CheckItem {
@@ -194,7 +194,7 @@ fn nearest_existing_ancestor(path: &Path) -> PathBuf {
     std::env::temp_dir()
 }
 
-pub fn probe_apfs_cow(target_data_dir: &Path) -> CheckItem {
+fn probe_apfs_cow(target_data_dir: &Path) -> CheckItem {
     let anchor = nearest_existing_ancestor(target_data_dir);
     let probe = match TempProbeDir::create_in(&anchor) {
         Ok(dir) => dir,
@@ -320,7 +320,7 @@ fn dir_ids(dir: &Path) -> Vec<String> {
     ids
 }
 
-pub fn check_engines(paths: &PhotonPaths) -> CheckItem {
+fn check_engines(paths: &PhotonPaths) -> CheckItem {
     let wine_ids = dir_ids(&paths.engines_wine_dir());
     let dxmt_ids = dir_ids(&paths.engines_dxmt_dir());
     let d3dmetal_ids = dir_ids(&paths.engines_d3dmetal_dir());

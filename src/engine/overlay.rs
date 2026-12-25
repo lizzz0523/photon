@@ -9,14 +9,14 @@ use crate::engine::{
 use crate::error::{PhotonError, Result};
 use crate::paths::PhotonPaths;
 
-pub const OVERLAY_READY_MARKER: &str = ".photon-overlay-ready";
+pub(super) const OVERLAY_READY_MARKER: &str = ".photon-overlay-ready";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OverlayRuntime {
-    pub overlay_dir: PathBuf,
-    pub wine_root: PathBuf,
-    pub wine_bin: PathBuf,
-    pub wineserver_bin: PathBuf,
+pub(crate) struct OverlayRuntime {
+    pub(crate) overlay_dir: PathBuf,
+    pub(crate) wine_root: PathBuf,
+    pub(crate) wine_bin: PathBuf,
+    pub(crate) wineserver_bin: PathBuf,
 }
 
 impl OverlayRuntime {
@@ -55,7 +55,7 @@ fn overlay_stamp(
     ))
 }
 
-pub fn ensure_runtime_overlay(
+pub(crate) fn ensure_runtime_overlay(
     paths: &PhotonPaths,
     wine: &WineEngine,
     backend: &dyn GraphicsBackend,
