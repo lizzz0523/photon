@@ -75,13 +75,13 @@ photon recipe sync --source ./recipes
 # 搜索配方
 photon recipe search
 
-# 1) 宿主机目录游戏（使用 exe_rel，需要 --game-dir）
+# 1) 本地免安装 / 已解压目录游戏（指定游戏所在目录）
 photon recipe apply celeste64 --game-dir /path/to/Celeste64
 
-# 2) 容器内启动器与 Steam 游戏（使用 C:\... 的 exe，不需要 --game-dir）
+# 2) 容器内启动器与 Steam 游戏（无需 --game-dir）
 photon recipe apply steam
 photon init steam
-# 安装 Steam 并登录后创建 logged-in 快照，详见 recipes/README.md
+# 安装 Steam、完成自更新并登录后退出，再创建可复用快照（完整步骤见 recipes/README.md）
 photon prefix snapshot create steam --name logged-in
 
 photon recipe apply moncage
@@ -138,17 +138,17 @@ photon run celeste64 --hud
 
 > **提示**：如果你的 `.toml` 配方保存在 `config/recipes/` 之外，也可以直接将文件路径（如 `./celeste64.toml`）传给 `validate`、`init` 或 `run`。
 
-如需为多个 Steam 游戏复用同一份已登录/已安装的 Steam 基础前缀快照，同时保持各自完全隔离的独立前缀目录，可从现有前缀或快照 CoW 克隆（注：`mode = "shared"` 仅表示在**单个游戏自身前缀内**共享 `wineserver` 会话，不代表多游戏共用同一前缀目录）：
+每个游戏默认拥有各自完全隔离的容器目录。如果想让多个 Steam 游戏复用同一份已登录的 Steam 基础环境（无需重复安装和登录），可以通过 `--from-prefix` 进行秒级 APFS CoW 克隆：
 
 ```bash
 # 从已有前缀克隆（GAME）
 photon init mygame --from-prefix steam --skip-deps
 
 # 从指定快照克隆（GAME:SNAPSHOT）
-photon init mygame --from-prefix steam:installed --skip-deps
+photon init mygame --from-prefix steam:logged-in --skip-deps
 
 # 替换已存在的目标前缀（保留目标自身的 snapshots/）
-photon init mygame --from-prefix steam:installed --skip-deps --recreate
+photon init mygame --from-prefix steam:logged-in --skip-deps --recreate
 ```
 
 ### 5. 快照回滚
@@ -218,8 +218,8 @@ hud = true                              # 是否开启 Apple Metal Performance H
 
 [prefix]
 arch = "win64"                          # win64 | wow64（32 位游戏推荐使用 wow64）
-mode = "exclusive"                      # exclusive（退出回收 wineserver）| shared（超时/detach 不强杀）
-wait = "session"                        # 仅 shared 模式有效：session（等整个会话结束）| process（主进程退出后即返回）
+mode = "exclusive"                      # exclusive（默认，退出后回收 wineserver）| shared（单前缀内多进程共享 wineserver，不强杀后台）
+wait = "session"                        # 仅 shared 模式有效：session（等待整个会话结束）| process（主进程退出后即返回）
 headless_safe = false                   # 默认 false；仅在自动化/CI 无头场景按需设为 true，开启后禁用崩溃弹窗与 mscoree/mshtml
 deps = []                               # 可选，init 时自动安装的 winetricks verb 列表
 
@@ -237,6 +237,8 @@ DXMT_CONFIG = "d3d11.preferredMaxFrameRate=60"
 # 例如让启动器绕开 DXMT，仅游戏本体使用 DXMT：
 "Launcher.exe" = "d3d11=d"
 ```
+
+> **关于 `[prefix].mode` 与 `[prefix].wait`**：`mode = "shared"` 仅表示在**单个游戏自身隔离的前缀内**允许多个进程共享同一 `wineserver` 会话（适合 Steam 或游戏启动器与游戏本体共存的场景，按 `Ctrl+C` 可安全分离而不杀后台进程），**并非**多个游戏共用同一个前缀目录；跨游戏复用登录态请使用 `--from-prefix` 进行 CoW 克隆。将 `wait = "process"`（或运行时传 `--detach`）开启后，主进程退出即返回终端，未传 `--debug` 时日志会直接写入 `cache/logs/`。
 
 ---
 
@@ -301,9 +303,9 @@ photon engine import d3dmetal --id gptk --path /path/to/game-porting-toolkit
 | | `photon recipe list` | 列出 `config/recipes/` 中的本地配方 |
 | | `photon recipe sync [--source <url\|dir>] [--no-proxy]` | 同步社区/本地配方索引到缓存 |
 | | `photon recipe search [query]` | 搜索已缓存的社区配方索引 |
-| | `photon recipe apply <id> [--game-dir <dir>] [--source] [--force] [--no-proxy]` | 下载、校验 SHA256 并安装社区配方（宿主机目录模板必传 `--game-dir`；容器内模板禁止传入 `--game-dir` 并会给出下一步指引） |
+| | `photon recipe apply <id> [--game-dir <dir>] [--source] [--force] [--no-proxy]` | 下载、校验 SHA256 并安装社区配方（本地目录游戏需传 `--game-dir`，容器内启动器/Steam 游戏无需传入） |
 | **容器与运行** | `photon init <recipe> [--skip-deps] [--recreate] [--from-prefix <game_id>[:<snapshot>]]` | 构建 CoW Overlay、初始化 Prefix；`--recreate` 按新配方重建并保留 `snapshots/`；`--from-prefix` 从已有前缀或快照 CoW 克隆独立前缀（可跨图形后端切换并自动清理旧后端 DLL；目标已存在时需配合 `--recreate`） |
-| | `photon run <recipe> [--hud\|--no-hud] [--debug <preset\|spec>] [--dry-run] [--timeout <s>] [--override-exe <exe>] [--detach] [-- <args>...]` | 启动游戏并完整记录日志（`--debug` 预设：`dll`/`err`/`audio`/`all`；`--detach` 仅限 `shared` 模式，主进程退出后不等待后台进程、非 `--debug` 时直写日志文件不镜像 `stdout`，且保留非零主进程退出码，仅 `0` 或 `Ctrl+C` detach 退出 `0`；超时退出码 `124`，中断 `130`） |
+| | `photon run <recipe> [--hud\|--no-hud] [--debug <preset\|spec>] [--dry-run] [--timeout <s>] [--override-exe <exe>] [--detach] [-- <args>...]` | 启动游戏并记录日志（`--debug` 预设：`dll`/`err`/`audio`/`all`；`--detach` 仅限 `shared` 模式，主进程退出后不等待后台进程并直写日志，非零主进程退出码仍会保留；超时退出码 `124`，中断 `130`） |
 | | `photon prefix rm <game_id>` | 删除游戏 Prefix 目录 |
 | | `photon prefix reset <game_id>` | 从 `base_prefix` 重置 Prefix（保留 `snapshots/`） |
 | **快照与依赖** | `photon prefix snapshot create <game_id> [--name] [--note]` | 创建 APFS CoW 快照 |

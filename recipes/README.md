@@ -28,10 +28,10 @@ photon recipe sync --source ./recipes
 photon recipe search
 photon recipe search steam
 
-# 1) 宿主机目录游戏（使用 exe_rel，需要 --game-dir）
+# 1) 本地免安装 / 已解压目录游戏（指定游戏所在目录）
 photon recipe apply celeste64 --game-dir /path/to/Celeste64
 
-# 2) 容器内启动器与 Steam 游戏（使用 C:\... 的 exe，不需要 --game-dir）
+# 2) 容器内启动器与 Steam 游戏（无需 --game-dir）
 photon recipe apply steam
 photon init steam
 photon run steam --override-exe /path/to/SteamSetup.exe -- /S
@@ -42,10 +42,6 @@ photon recipe apply moncage
 photon init moncage --from-prefix steam:logged-in --skip-deps
 photon run moncage
 ```
-
-> **关于 `mode = "shared"`**：`mode = "shared"` 表示在**单个游戏自身隔离的 Prefix 目录内**允许多个进程共享同一 `wineserver` 会话（如 Steam 与游戏本体），并非多个游戏共用同一目录。跨游戏复用登录态请通过 `photon init <game_id> --from-prefix steam:logged-in --skip-deps` 进行 APFS CoW 克隆。
->
-> **提示**：若 `Sikarugir 10.0_8` 启动时提示缺少 `libfreetype.6.dylib` 或 `libgnutls.30.dylib`，可在对应配方的 `[env]` 中设置 `DYLD_FALLBACK_LIBRARY_PATH` 指向包含上述 `.dylib` 的支持库目录。
 
 ## 实机测试清单（启动器、游戏与基准）
 
@@ -59,6 +55,10 @@ photon run moncage
 | **Celeste 64: Fragments of the Mountain** (`v1.1.1`) | game | 64 位（.NET 8） | OpenGL 4.1 → Metal + CoreAudio | `sikarugir-10.0_8` + `builtin` | `[env]` 设置 `DOTNET_EnableWriteXorExecute = "0"` 解决 W^X 卡住问题；FMOD 音频与资源加载正常 | [celeste64.toml](games/celeste64.toml) |
 | **Unigine Superposition 1.1** | benchmark | 64 位 | Direct3D 11 → Metal | `sikarugir-10.0_8` + `dxmt v0.81` | 默认 `1280x720` 窗口化、无音频（`-sound_app null`）、`-quality low -textures low`；`Apple M2 Pro` + `D3D_FEATURE_LEVEL_11_1` + `[libMTLHud]` 正常挂载 | [unigine-superposition.toml](benchmarks/unigine-superposition.toml) |
 | **Unigine Heaven 4.0** | benchmark | 32 位 WoW64 | Direct3D 11 → Metal | `sikarugir-10.0_8` + `dxmt v0.81` | 默认 `1280x720` 窗口化、无音频（`-sound_app null`）；`Apple M2 Pro` + `D3D_FEATURE_LEVEL_11_1` + `[libMTLHud]` 曲面细分场景稳定运行 | [unigine-heaven.toml](benchmarks/unigine-heaven.toml) |
+
+> **关于 `mode = "shared"`**：上表 Steam 配方中的 `[prefix].mode = "shared"` 表示在**单个游戏自身隔离的 Prefix 目录内**允许多个进程共享同一 `wineserver` 会话（如 Steam 与游戏本体），并非多个游戏共用同一目录。跨游戏复用登录态请通过 `photon init <game_id> --from-prefix steam:logged-in --skip-deps` 进行 APFS CoW 克隆。
+>
+> **提示**：若 `Sikarugir 10.0_8` 启动时提示缺少 `libfreetype.6.dylib` 或 `libgnutls.30.dylib`，可在对应配方的 `[env]` 中设置 `DYLD_FALLBACK_LIBRARY_PATH` 指向包含上述 `.dylib` 的支持库目录。
 
 ## 新增或修改配方
 
