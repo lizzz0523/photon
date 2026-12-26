@@ -5,13 +5,14 @@ id = "moncage"
 name = "Moncage"
 category = "game"
 steam_app_id = 1195290
+recommended_from_prefix = "steam:logged-in"
 tags = ["dx11", "dxmt", "64bit", "steam", "puzzle", "unity"]
 verified_os = "macOS 26.7.1"
 verified_chip = "Apple M2 Pro"
-notes = "Unity Direct3D 11 puzzle game (Moncage.exe). Runs smoothly via DXMT v0.81 inside a shared wow64 Steam prefix (clone a logged-in Steam prefix with `photon init moncage --from-prefix steam:logged-in --skip-deps`, or point --game-dir at the Steam installation folder containing steam.exe). Process overrides keep steamwebhelper.exe on builtin d3d11/dxgi."
+notes = "Unity Direct3D 11 puzzle game (Moncage.exe). Uses an in-prefix Steam executable with mode = \"shared\" (meaning a shared wineserver session inside moncage's own isolated prefix, not a prefix shared with other games). Apply with `photon recipe apply moncage`, then clone a logged-in Steam base snapshot into moncage's prefix via `photon init moncage --from-prefix steam:logged-in --skip-deps`. Process overrides keep steamwebhelper.exe on builtin d3d11/dxgi."
 
 [game]
-exe_rel = "steam.exe"
+exe = "C:\\Program Files (x86)\\Steam\\steam.exe"
 args = ["-no-cef-sandbox", "-cef-disable-gpu", "-applaunch", "1195290"]
 
 [engine]

@@ -19,7 +19,7 @@
     └── <game_id>/          # 可选：独立游戏目录
 ```
 
-> **重要保护约束**：对已登录或已下载游戏的共享 Steam 前缀，严禁随意执行 `photon init <id> --recreate` 或 `photon prefix rm <id>`，以免清除登录态、游戏文件、存档与快照。
+> **重要保护约束**：对已登录或已下载游戏的 `steam` 基础前缀（含其 `logged-in` 快照），严禁随意执行 `photon init <id> --recreate` 或 `photon prefix rm <id>`，以免清除登录态、游戏文件、存档与快照。
 
 日常使用入口：
 
@@ -36,7 +36,7 @@ export PHOTON_HOME="$PWD/.photon/home"
 - **`headless_safe` 默认为 `false`**：`PrefixConfig.headless_safe` 仅作为显式 opt-in；全局开启会禁用崩溃弹窗与 `mshtml`/Mono 提示，导致部分 `.NET Framework` 或内嵌浏览器游戏运行异常。
 - **原子重建与统一 `<RECIPE>` 参数**：`photon init <recipe> --recreate` 在原子重建前缀时保留 `snapshots/`；`validate`、`init`、`run` 均统一支持直接传入裸 `game_id` 或配置文件路径。
 - **APFS CoW 前缀/快照克隆（`--from-prefix <game_id>[:<snapshot>]`）**：`photon init <recipe> --from-prefix steam[:installed] --skip-deps` 会从已有游戏前缀或快照 CoW 克隆出独立的 `<recipe>` 前缀（源前缀/快照永不被修改），便于多个 Steam 游戏复用同一份已安装的前缀而无需重复下载。克隆时会校验 `wine_id`、`arch`、`headless_safe` 一致，继承源 `managed_app_defaults` / `managed_global_dll_overrides` / `installed_deps` 以便清理旧覆写并跳过已装依赖；切换到不同图形后端前会先恢复所有 `.bak` 原始 Wine DLL，再移除无备份的 D3DMetal 符号链接，并且仅当未从 `.bak` 恢复原始文件时才移除 DXMT 专属的常规文件（`winemetal.dll` / `nvngx.dll`）。目标前缀已存在时必须配合 `--recreate`（保留目标自身的 `snapshots/`）。
-- **`shared` 模式等待策略与无损 detach（`src/recipe.rs`、`src/prefix/mod.rs` & `src/runner.rs`）**：通过 `[prefix].wait = "session" | "process"`（默认 `"session"`，向后兼容 v1；在 `exclusive` 模式下设置 `"process"` 会被 `Recipe::validate()` 拒绝）或 CLI `photon run --detach`（仅限 `shared` 模式，在 `run_recipe` 入口 fail-fast 校验且运行时覆盖为 `process`）控制主进程退出后的等待行为。
+- **`shared` 模式等待策略与无损 detach（`src/recipe.rs`、`src/prefix/mod.rs` & `src/runner.rs`）**：`prefix.mode = "shared"` 仅表示在**单个游戏自身的隔离前缀目录内**允许多个进程共享同一 `wineserver` 会话（并非多个游戏共用同一个 Steam 前缀目录）。通过 `[prefix].wait = "session" | "process"`（默认 `"session"`，向后兼容 v1；在 `exclusive` 模式下设置 `"process"` 会被 `Recipe::validate()` 拒绝）或 CLI `photon run --detach`（仅限 `shared` 模式，在 `run_recipe` 入口 fail-fast 校验且运行时覆盖为 `process`）控制主进程退出后的等待行为。
   - `session` 模式：未指定 `--timeout` 时，主进程退出后（无论退出码是否为 0，只要未被中断/超时/IO 报错）`wait_wineserver` 会无上限执行 `wineserver -w` 直至整个共享前缀会话结束（若 500ms 后仍在等待则向 stderr 输出一次提示）；期间按 `Ctrl+C` 仅终止 waiter 并返回 `detached = true, user_detached = true`（绝不调用 `wineserver -k`，并在返回 TUI/shell 前停止 `stdout`/`stderr` 终端镜像），CLI 会打印 `photon run detached: ... (primary exit=...)` 并以退出码 `0` 结束（即使 `primary_exit != 0`，同时 `RunResult.exit_code` 仍保留 `primary_exit`）。指定 `--timeout` 时，Phase 1 与 Phase 2 共享同一总预算，Phase 2 超时同样仅终止 waiter 并返回退出码 `124` 与 `detached = true`。
   - `process` 模式（或 `--detach`）：主进程退出后仅执行 200ms 短探测（不打印 500ms 等待提示；若 `wineserver -w` 在探测期内退出则报告 `detached = false`，否则报告 `detached = true, user_detached = false` 且绝不调用 `wineserver -k`）。CLI 仍会打印 `photon run detached: ... (primary exit=...)`，并保留非零 `primary_exit` 作为 CLI 退出码（仅当 `primary_exit == 0` 或用户按 `Ctrl+C` 触发 `user_detached = true` 时退出 `0`）。在非 `--debug`（`!stream_stderr`）下会通过单次 `OpenOptions`（`O_CREAT | O_APPEND`，并在同一 fd 上 `set_len(0)`）直接打开 `plan.log_file` 作为子进程 `stdout`/`stderr`（不进行实时 `stdout` 终端镜像），确保 Photon 退出后存活的后台进程继续写入完整日志而不会触发 `SIGPIPE` 或丢日志；`--debug` 下仍走 piped tee 路径并在 detach 时共享单个 250ms 截止时间安全断开读取线程以避免管道死锁。
 - **macOS CJK 字体替换（`src/prefix/registry.rs`）**：Wine 的 `win32u.so` 已通过 CoreText 自动索引 macOS 中文字体（如 `STHeiti`）。基础前缀初始化仅写入纯注册表 `HKCU\Software\Wine\Fonts\Replacements`（映射常见 Windows 中文字体名到 `STHeiti`），`init_recipe_prefix_with_options` 也会按前缀 `arch` 幂等自愈历史/克隆前缀（`--from-prefix` 仅写目标克隆不修改源），**严禁向 `drive_c/windows/Fonts/` 软链接系统 `.ttc`/`.ttf`**；写入前需 fail-closed 校验 `user.reg`/`system.reg` 不是符号链接。
@@ -45,7 +45,8 @@ export PHOTON_HOME="$PWD/.photon/home"
   - `DYLD_FALLBACK_LIBRARY_PATH` 采用合并策略：后端 `external_dir` 在前，用户 `[env]` 条目居中，`/usr/lib` 兜底，去重且不互相覆盖。
 - **真实游戏排障结论**：
   - **Celeste 64（`.NET 8` + OpenGL 4.1 on Metal）**：在 Wine 10 + Rosetta 2 下设置 `DOTNET_EnableWriteXorExecute = "0"` 即可消除加载 `FosterPlatform.dll` 后的 W^X 卡住问题。配方见 [`recipes/games/celeste64.toml`](../recipes/games/celeste64.toml)。
-  - **Order of the Sinking Star（纯 DX12 `12_0`，Steam WoW64 共享前缀 + D3DMetal 3）**：
+  - **Order of the Sinking Star（纯 DX12 `12_0`，WoW64 独立前缀 + `mode = "shared"` + D3DMetal 3）**：
+    - 推荐先通过 `photon recipe apply steam` 建立并快照 `steam:logged-in`，再 `photon recipe apply order-of-the-sinking-star` 并 `photon init order-of-the-sinking-star --from-prefix steam:logged-in --skip-deps` CoW 克隆出独立前缀。
     - D3DMetal 的 GPU 错误输出在 macOS Unified Log 而非 stderr，排查黑屏/挂起优先用 `/usr/bin/log show` 检索 `D3DMetal` / `kIOGPUCommandBufferCallbackError`。
     - 设置 `D3DM_VENDOR_ID = "0x8086"` 可让游戏关闭 `USE_LOOP_SCALARIZATION`（shader flags `11264 -> 9216`），彻底消除第 1 帧 Metal `kIOGPUCommandBufferCallbackErrorHang`。
     - `[process_overrides.dll_overrides]` 保持 `steamwebhelper.exe = "d3d11,dxgi=b"`，并为 `sinking_star.exe` 禁用 `gameoverlayrenderer64=d`。配方见 [`recipes/games/order-of-the-sinking-star.toml`](../recipes/games/order-of-the-sinking-star.toml)。

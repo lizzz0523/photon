@@ -34,11 +34,22 @@ backend = "builtin"
 arch = "win64"
 
 [[entries]]
+id = "steam"
+name = "Steam (Windows Base Prefix)"
+category = "launcher"
+path = "launchers/steam.toml"
+sha256 = "f55b048bcd622d8a50b1cd743c3143181f012c95959b25bfa38950b3bc322319"
+tags = ["steam", "launcher", "dxmt", "wow64", "base-prefix"]
+wine = "sikarugir-10.0_8"
+backend = "dxmt"
+arch = "wow64"
+
+[[entries]]
 id = "order-of-the-sinking-star"
 name = "Order of the Sinking Star"
 category = "game"
 path = "games/order-of-the-sinking-star.toml"
-sha256 = "e6e4a59a6f890ec0c13da9f508c5290991a387c964c22ff55eae3c7b1b615d12"
+sha256 = "37703e88c0a5518add37d958898be5095859c4ea8b290ea8e94a7eab61643aca"
 tags = ["dx12", "d3dmetal", "64bit", "steam", "puzzle", "gptk3"]
 wine = "sikarugir-10.0_8"
 backend = "d3dmetal"
@@ -49,7 +60,7 @@ id = "moncage"
 name = "Moncage"
 category = "game"
 path = "games/moncage.toml"
-sha256 = "d9b14a7059464b28f0f3f1d9b55209f85758044110709baa69009c19c5cdf284"
+sha256 = "ead0fb52412c694447914016fb5266a87adcfd512871264596313ab74c48aa92"
 tags = ["dx11", "dxmt", "64bit", "steam", "puzzle", "unity"]
 wine = "sikarugir-10.0_8"
 backend = "dxmt"

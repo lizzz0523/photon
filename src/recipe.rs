@@ -182,9 +182,9 @@ impl Recipe {
     pub(crate) fn parse_toml(input: &str) -> Result<Self> {
         let recipe: Self = toml::from_str(input).map_err(|e| {
             let mut msg = e.to_string();
-            if input.contains("[meta]") && input.contains("exe_rel") {
+            if input.contains("[meta]") && (input.contains("exe_rel") || input.contains("category")) {
                 msg.push_str(
-                    " (this looks like a community recipe template; use `photon recipe validate-all <dir>` or `photon recipe apply <id> --game-dir <dir>`)",
+                    " (this looks like a community recipe template; use `photon recipe validate-all <dir>` or `photon recipe apply <id> [--game-dir <dir>]`)",
                 );
             }
             PhotonError::InvalidRecipe(msg)
@@ -866,5 +866,31 @@ wait = "bogus"
             Recipe::parse_toml(bogus_wait_toml),
             Err(PhotonError::InvalidRecipe(_))
         ));
+    }
+
+    #[test]
+    fn parse_toml_gives_template_hint_for_in_prefix_template() {
+        let in_prefix_tmpl = r#"
+schema_version = 1
+[meta]
+id = "steam"
+name = "Steam"
+category = "game"
+[game]
+exe = "C:\\Program Files (x86)\\Steam\\steam.exe"
+[engine]
+wine = "sikarugir-10.0_8"
+[graphics]
+backend = "dxmt"
+version = "v0.81"
+[prefix]
+arch = "wow64"
+mode = "shared"
+"#;
+        let err = Recipe::parse_toml(in_prefix_tmpl).expect_err("template must fail as Recipe");
+        assert!(
+            matches!(err, PhotonError::InvalidRecipe(ref m) if m.contains("community recipe template")),
+            "expected template hint, got: {err:?}"
+        );
     }
 }

@@ -1,0 +1,30 @@
+schema_version = 1
+
+[meta]
+id = "steam"
+name = "Steam (Windows Base Prefix)"
+category = "launcher"
+tags = ["steam", "launcher", "dxmt", "wow64", "base-prefix"]
+verified_os = "macOS 26.7.1"
+verified_chip = "Apple M2 Pro"
+notes = "Reusable Windows Steam base prefix template (wow64 + dxmt v0.81). Run `photon init steam`, install SteamSetup.exe via `photon run steam --override-exe /path/to/SteamSetup.exe -- /S`, launch `photon run steam` to complete self-update and sign in, exit Steam cleanly, then run `photon prefix snapshot create steam --name logged-in`. Clone this snapshot into isolated per-game prefixes via `photon init <game_id> --from-prefix steam:logged-in --skip-deps`. If Sikarugir 10.0_8 warns about missing libfreetype.6.dylib or libgnutls.30.dylib, add DYLD_FALLBACK_LIBRARY_PATH pointing to your support-lib directory in [env]."
+
+[game]
+exe = "C:\\Program Files (x86)\\Steam\\steam.exe"
+args = ["-no-cef-sandbox", "-cef-disable-gpu"]
+
+[engine]
+wine = "sikarugir-10.0_8"
+sync = "auto"
+
+[graphics]
+backend = "dxmt"
+version = "v0.81"
+hud = false
+
+[prefix]
+arch = "wow64"
+mode = "shared"
+
+[process_overrides.dll_overrides]
+"steamwebhelper.exe" = "d3d11,dxgi=b"

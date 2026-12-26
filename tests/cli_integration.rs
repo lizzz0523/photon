@@ -894,6 +894,7 @@ fn community_recipes_local_validate_sync_search_apply_and_run_by_id() {
     assert!(val_txt.contains("celeste64"));
     assert!(val_txt.contains("order-of-the-sinking-star"));
     assert!(val_txt.contains("moncage"));
+    assert!(val_txt.contains("steam"));
 
     // 2. sync from local directory
     let sync = photon_cmd(&home)
@@ -902,7 +903,7 @@ fn community_recipes_local_validate_sync_search_apply_and_run_by_id() {
         .output()
         .unwrap();
     assert!(sync.status.success(), "stderr: {}", String::from_utf8_lossy(&sync.stderr));
-    assert!(String::from_utf8_lossy(&sync.stdout).contains("5 entries"));
+    assert!(String::from_utf8_lossy(&sync.stdout).contains("6 entries"));
 
     // 3. search heaven
     let search = photon_cmd(&home)
@@ -922,6 +923,65 @@ fn community_recipes_local_validate_sync_search_apply_and_run_by_id() {
         .output()
         .unwrap();
     assert!(apply.status.success(), "stderr: {}", String::from_utf8_lossy(&apply.stderr));
+
+    // 4a. in-prefix launcher & game apply cleanly without --game-dir and reject mismatched --game-dir
+    let apply_steam = photon_cmd(&home)
+        .args(["recipe", "apply", "steam"])
+        .output()
+        .unwrap();
+    assert!(
+        apply_steam.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&apply_steam.stderr)
+    );
+    let apply_steam_out = String::from_utf8_lossy(&apply_steam.stdout);
+    assert!(
+        apply_steam_out.contains("next: photon init steam"),
+        "stdout: {apply_steam_out}"
+    );
+
+    let apply_moncage = photon_cmd(&home)
+        .args(["recipe", "apply", "moncage"])
+        .output()
+        .unwrap();
+    assert!(
+        apply_moncage.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&apply_moncage.stderr)
+    );
+    let validate_moncage = photon_cmd(&home)
+        .args(["recipe", "validate", "moncage"])
+        .output()
+        .unwrap();
+    assert!(
+        validate_moncage.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&validate_moncage.stderr)
+    );
+    assert!(String::from_utf8_lossy(&validate_moncage.stdout).contains("valid recipe: id=moncage"));
+
+    let moncage_with_dir = photon_cmd(&home)
+        .args(["recipe", "apply", "moncage", "--force", "--game-dir"])
+        .arg(&game_dir)
+        .output()
+        .unwrap();
+    assert!(!moncage_with_dir.status.success());
+    assert!(
+        String::from_utf8_lossy(&moncage_with_dir.stderr).contains("does not accept --game-dir"),
+        "stderr: {}",
+        String::from_utf8_lossy(&moncage_with_dir.stderr)
+    );
+
+    let celeste_no_dir = photon_cmd(&home)
+        .args(["recipe", "apply", "celeste64"])
+        .output()
+        .unwrap();
+    assert!(!celeste_no_dir.status.success());
+    assert!(
+        String::from_utf8_lossy(&celeste_no_dir.stderr).contains("requires --game-dir"),
+        "stderr: {}",
+        String::from_utf8_lossy(&celeste_no_dir.stderr)
+    );
 
     // 4b. validate by bare <game_id>
     let validate_id = photon_cmd(&home)

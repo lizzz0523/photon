@@ -75,8 +75,18 @@ photon recipe sync --source ./recipes
 # 搜索配方
 photon recipe search
 
-# 校验 SHA256 并绑定到本地游戏目录
+# 1) 宿主机目录游戏（使用 exe_rel，需要 --game-dir）
 photon recipe apply celeste64 --game-dir /path/to/Celeste64
+
+# 2) 容器内启动器与 Steam 游戏（使用 C:\... 的 exe，不需要 --game-dir）
+photon recipe apply steam
+photon init steam
+# 安装 Steam 并登录后创建 logged-in 快照，详见 recipes/README.md
+photon prefix snapshot create steam --name logged-in
+
+photon recipe apply moncage
+photon init moncage --from-prefix steam:logged-in --skip-deps
+photon run moncage
 ```
 
 #### 方式 B：手写一份最小 `game.toml`
@@ -128,7 +138,7 @@ photon run celeste64 --hud
 
 > **提示**：如果你的 `.toml` 配方保存在 `config/recipes/` 之外，也可以直接将文件路径（如 `./celeste64.toml`）传给 `validate`、`init` 或 `run`。
 
-如需为多个 Steam 游戏复用同一个已登录/已安装的共享前缀，同时保持各自独立隔离，可从现有前缀或快照 CoW 克隆：
+如需为多个 Steam 游戏复用同一份已登录/已安装的 Steam 基础前缀快照，同时保持各自完全隔离的独立前缀目录，可从现有前缀或快照 CoW 克隆（注：`mode = "shared"` 仅表示在**单个游戏自身前缀内**共享 `wineserver` 会话，不代表多游戏共用同一前缀目录）：
 
 ```bash
 # 从已有前缀克隆（GAME）
@@ -291,7 +301,7 @@ photon engine import d3dmetal --id gptk --path /path/to/game-porting-toolkit
 | | `photon recipe list` | 列出 `config/recipes/` 中的本地配方 |
 | | `photon recipe sync [--source <url\|dir>] [--no-proxy]` | 同步社区/本地配方索引到缓存 |
 | | `photon recipe search [query]` | 搜索已缓存的社区配方索引 |
-| | `photon recipe apply <id> --game-dir <dir> [--source] [--force] [--no-proxy]` | 下载、校验 SHA256 并绑定到本地游戏目录 |
+| | `photon recipe apply <id> [--game-dir <dir>] [--source] [--force] [--no-proxy]` | 下载、校验 SHA256 并安装社区配方（宿主机目录模板必传 `--game-dir`；容器内模板禁止传入 `--game-dir` 并会给出下一步指引） |
 | **容器与运行** | `photon init <recipe> [--skip-deps] [--recreate] [--from-prefix <game_id>[:<snapshot>]]` | 构建 CoW Overlay、初始化 Prefix；`--recreate` 按新配方重建并保留 `snapshots/`；`--from-prefix` 从已有前缀或快照 CoW 克隆独立前缀（可跨图形后端切换并自动清理旧后端 DLL；目标已存在时需配合 `--recreate`） |
 | | `photon run <recipe> [--hud\|--no-hud] [--debug <preset\|spec>] [--dry-run] [--timeout <s>] [--override-exe <exe>] [--detach] [-- <args>...]` | 启动游戏并完整记录日志（`--debug` 预设：`dll`/`err`/`audio`/`all`；`--detach` 仅限 `shared` 模式，主进程退出后不等待后台进程、非 `--debug` 时直写日志文件不镜像 `stdout`，且保留非零主进程退出码，仅 `0` 或 `Ctrl+C` detach 退出 `0`；超时退出码 `124`，中断 `130`） |
 | | `photon prefix rm <game_id>` | 删除游戏 Prefix 目录 |
@@ -317,6 +327,8 @@ photon engine import d3dmetal --id gptk --path /path/to/game-porting-toolkit
   在配方的 `[env]` 中加入 `DOTNET_EnableWriteXorExecute = "0"`（已在 Celeste 64 上通过单变量 A/B 对照实证定位）。
 - **安装 `winetricks` 依赖失败怎么办？**
   `photon prefix deps install` 默认会在安装前自动创建 `pre-deps-*` APFS 快照；若某个 verb 失败，错误信息会直接给出对应的 `photon prefix snapshot restore` 回滚命令与分依赖日志路径。
+- **Sikarugir 10.0_8 缺少动态库警告？**
+  若启动时提示缺少 `libfreetype.6.dylib` 或 `libgnutls.30.dylib`，可在配方的 `[env]` 中设置 `DYLD_FALLBACK_LIBRARY_PATH` 指向包含对应 `.dylib` 的支持库目录。
 - **下载缓慢或网络超时？**
   检查代理环境变量，或尝试 `--no-proxy` 直连；已下载分片会保留，再次执行会自动续传。
 

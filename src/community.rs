@@ -11,6 +11,7 @@ use tracing::warn;
 use crate::engine::{read_toml_file, unique_staging_path};
 use crate::error::{PhotonError, Result};
 use crate::paths::{PhotonPaths, absolutize_if_relative};
+use crate::prefix::PrefixCloneSource;
 use crate::recipe::{
     EngineConfig, GameConfig, GraphicsBackendKind, GraphicsConfig, PrefixArch, PrefixConfig,
     ProcessOverrides, Recipe, SCHEMA_VERSION, validate_id,
@@ -24,6 +25,7 @@ pub(crate) const DEFAULT_RECIPES_SOURCE: &str =
 pub(crate) enum RecipeCategory {
     Game,
     Benchmark,
+    Launcher,
 }
 
 impl RecipeCategory {
@@ -31,6 +33,7 @@ impl RecipeCategory {
         match self {
             Self::Game => "game",
             Self::Benchmark => "benchmark",
+            Self::Launcher => "launcher",
         }
     }
 }
@@ -43,6 +46,8 @@ struct TemplateMeta {
     #[serde(default)]
     steam_app_id: Option<u32>,
     #[serde(default)]
+    recommended_from_prefix: Option<String>,
+    #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
     verified_os: Option<String>,
@@ -54,11 +59,27 @@ struct TemplateMeta {
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 struct TemplateGameConfig {
-    exe_rel: String,
+    #[serde(default)]
+    exe_rel: Option<String>,
+    #[serde(default)]
+    exe: Option<String>,
     #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
     workdir_rel: Option<String>,
+    #[serde(default)]
+    workdir: Option<String>,
+}
+
+enum TemplateLaunchTarget<'a> {
+    HostDir {
+        exe_rel: &'a str,
+        workdir_rel: Option<&'a str>,
+    },
+    InPrefix {
+        exe: &'a str,
+        workdir: Option<&'a str>,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -107,6 +128,7 @@ pub(crate) struct ApplyResult {
     pub(crate) output_path: PathBuf,
     pub(crate) sha256: String,
     pub(crate) warnings: Vec<String>,
+    pub(crate) next_steps: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +186,109 @@ fn validate_safe_rel_path(raw: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_in_prefix_win_path(raw: &str, field: &str) -> Result<()> {
+    if raw.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(PhotonError::InvalidRecipe(format!(
+            "{field} must not contain control characters"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PhotonError::InvalidRecipe(format!(
+            "{field} must not be empty"
+        )));
+    }
+    let bytes = trimmed.as_bytes();
+    if !(bytes.len() >= 3
+        && bytes[0].eq_ignore_ascii_case(&b'c')
+        && bytes[1] == b':'
+        && bytes[2] == b'\\')
+    {
+        return Err(PhotonError::InvalidRecipe(format!(
+            "{field} must be an in-prefix Windows path starting with 'C:\\': '{trimmed}'"
+        )));
+    }
+    let rest = &trimmed[3..];
+    if rest.is_empty() {
+        return Err(PhotonError::InvalidRecipe(format!(
+            "{field} must specify a path beneath 'C:\\': '{trimmed}'"
+        )));
+    }
+    if rest.contains(':') {
+        return Err(PhotonError::InvalidRecipe(format!(
+            "{field} must not contain ':' after drive prefix: '{trimmed}'"
+        )));
+    }
+    if rest.contains('/') {
+        return Err(PhotonError::InvalidRecipe(format!(
+            "{field} must use backslash separators ('\\') beneath 'C:\\': '{trimmed}'"
+        )));
+    }
+    for seg in rest.split('\\') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(PhotonError::InvalidRecipe(format!(
+                "{field} contains invalid path segment '{seg}': '{trimmed}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn in_prefix_win_path_to_host_path(prefix_dir: &Path, win_path: &str) -> Result<PathBuf> {
+    validate_in_prefix_win_path(win_path, "game.exe")?;
+    let rest = &win_path.trim()[3..];
+    let mut path = prefix_dir.join("pfx").join("drive_c");
+    for seg in rest.split('\\') {
+        path.push(seg);
+    }
+    Ok(path)
+}
+
+impl TemplateGameConfig {
+    fn launch_target(&self) -> Result<TemplateLaunchTarget<'_>> {
+        match (self.exe_rel.as_deref(), self.exe.as_deref()) {
+            (Some(_), Some(_)) => Err(PhotonError::InvalidRecipe(
+                "game.exe and game.exe_rel are mutually exclusive".to_string(),
+            )),
+            (None, None) => Err(PhotonError::InvalidRecipe(
+                "either game.exe_rel or game.exe must be specified".to_string(),
+            )),
+            (Some(exe_rel), None) => {
+                if self.workdir.is_some() {
+                    return Err(PhotonError::InvalidRecipe(
+                        "game.workdir cannot be combined with game.exe_rel; use game.workdir_rel"
+                            .to_string(),
+                    ));
+                }
+                validate_safe_rel_path(exe_rel, "game.exe_rel")?;
+                if let Some(wd) = self.workdir_rel.as_deref() {
+                    validate_safe_rel_path(wd, "game.workdir_rel")?;
+                }
+                Ok(TemplateLaunchTarget::HostDir {
+                    exe_rel,
+                    workdir_rel: self.workdir_rel.as_deref(),
+                })
+            }
+            (None, Some(exe)) => {
+                if self.workdir_rel.is_some() {
+                    return Err(PhotonError::InvalidRecipe(
+                        "game.workdir_rel cannot be combined with game.exe; use game.workdir"
+                            .to_string(),
+                    ));
+                }
+                validate_in_prefix_win_path(exe, "game.exe")?;
+                if let Some(wd) = self.workdir.as_deref() {
+                    validate_in_prefix_win_path(wd, "game.workdir")?;
+                }
+                Ok(TemplateLaunchTarget::InPrefix {
+                    exe,
+                    workdir: self.workdir.as_deref(),
+                })
+            }
+        }
+    }
+}
+
 impl RecipeTemplate {
     fn parse_toml(input: &str) -> Result<Self> {
         let tmpl: Self =
@@ -187,12 +312,32 @@ impl RecipeTemplate {
                 "meta.name must not be empty".to_string(),
             ));
         }
-        validate_safe_rel_path(&self.game.exe_rel, "game.exe_rel")?;
-        if let Some(wd) = self.game.workdir_rel.as_deref()
-            && !wd.trim().is_empty()
-        {
-            validate_safe_rel_path(wd, "game.workdir_rel")?;
+        if let Some(raw_src) = self.meta.recommended_from_prefix.as_deref() {
+            let parsed = PrefixCloneSource::parse(raw_src).map_err(|e| {
+                PhotonError::InvalidRecipe(format!(
+                    "invalid meta.recommended_from_prefix '{raw_src}': {e}"
+                ))
+            })?;
+            if parsed.game_id == self.meta.id && parsed.snapshot_id.is_none() {
+                return Err(PhotonError::InvalidRecipe(format!(
+                    "meta.recommended_from_prefix '{raw_src}' cannot reference itself without a snapshot"
+                )));
+            }
         }
+
+        let (exe, workdir) = match self.game.launch_target()? {
+            TemplateLaunchTarget::HostDir {
+                exe_rel,
+                workdir_rel,
+            } => (
+                exe_rel.trim().to_string(),
+                workdir_rel.map(|wd| wd.trim().to_string()),
+            ),
+            TemplateLaunchTarget::InPrefix { exe, workdir } => (
+                exe.trim().to_string(),
+                workdir.map(|wd| wd.trim().to_string()),
+            ),
+        };
 
         // Materialize a dummy Recipe to reuse all Recipe::validate() checks.
         let dummy = Recipe {
@@ -200,9 +345,9 @@ impl RecipeTemplate {
             game: GameConfig {
                 id: self.meta.id.clone(),
                 name: Some(self.meta.name.clone()),
-                exe: self.game.exe_rel.clone(),
+                exe,
                 args: self.game.args.clone(),
-                workdir: self.game.workdir_rel.clone(),
+                workdir,
             },
             engine: self.engine.clone(),
             graphics: self.graphics.clone(),
@@ -213,20 +358,47 @@ impl RecipeTemplate {
         dummy.validate()
     }
 
-    fn bind_to_game_dir(&self, game_dir: &Path) -> Result<Recipe> {
+    fn materialize(&self, game_dir: Option<&Path>) -> Result<Recipe> {
         self.validate()?;
-        let abs_dir = absolutize_if_relative(game_dir)?;
-        let exe = abs_dir
-            .join(self.game.exe_rel.trim().replace('\\', "/"))
-            .display()
-            .to_string();
-        let workdir = self
-            .game
-            .workdir_rel
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|wd| abs_dir.join(wd.replace('\\', "/")).display().to_string());
+        let (exe, workdir) = match self.game.launch_target()? {
+            TemplateLaunchTarget::HostDir {
+                exe_rel,
+                workdir_rel,
+            } => {
+                let Some(dir) = game_dir else {
+                    return Err(PhotonError::InvalidInput(format!(
+                        "recipe '{}' requires --game-dir <dir> to bind '{}'",
+                        self.meta.id,
+                        exe_rel.trim()
+                    )));
+                };
+                let abs_dir = absolutize_if_relative(dir)?;
+                let exe = abs_dir
+                    .join(exe_rel.trim().replace('\\', "/"))
+                    .display()
+                    .to_string();
+                let workdir = workdir_rel.map(|wd| {
+                    abs_dir
+                        .join(wd.trim().replace('\\', "/"))
+                        .display()
+                        .to_string()
+                });
+                (exe, workdir)
+            }
+            TemplateLaunchTarget::InPrefix { exe, workdir } => {
+                if game_dir.is_some() {
+                    return Err(PhotonError::InvalidInput(format!(
+                        "recipe '{}' uses an in-prefix executable ('{}') and does not accept --game-dir",
+                        self.meta.id,
+                        exe.trim()
+                    )));
+                }
+                (
+                    exe.trim().to_string(),
+                    workdir.map(|wd| wd.trim().to_string()),
+                )
+            }
+        };
 
         let recipe = Recipe {
             schema_version: self.schema_version,
@@ -490,7 +662,7 @@ pub(crate) fn search_index<'a>(index: &'a RecipeIndex, query: Option<&str>) -> V
 pub(crate) fn apply_recipe(
     paths: &PhotonPaths,
     id: &str,
-    game_dir: &Path,
+    game_dir: Option<&Path>,
     source_override: Option<&str>,
     force: bool,
     use_proxy: bool,
@@ -544,23 +716,91 @@ pub(crate) fn apply_recipe(
         )));
     }
 
-    let recipe = template.bind_to_game_dir(game_dir)?;
+    let recipe = template.materialize(game_dir)?;
     let encoded = toml::to_string_pretty(&recipe)
         .map_err(|e| PhotonError::InvalidRecipe(format!("failed encoding recipe: {e}")))?;
     atomic_write_bytes(&output_path, encoded.as_bytes())?;
 
     let mut warnings = Vec::new();
-    if !game_dir.is_dir() {
-        warnings.push(format!(
-            "game directory does not exist yet: {} (create or extract game files here before running)",
-            game_dir.display()
-        ));
-    } else if !Path::new(&recipe.game.exe).is_file() {
-        warnings.push(format!(
-            "resolved executable not found: {} (verify --game-dir or edit exe in {})",
-            recipe.game.exe,
-            output_path.display()
-        ));
+    let mut next_steps = Vec::new();
+    match template.game.launch_target()? {
+        TemplateLaunchTarget::HostDir { .. } => {
+            if let Some(dir) = game_dir {
+                if !dir.is_dir() {
+                    warnings.push(format!(
+                        "game directory does not exist yet: {} (create or extract game files here before running)",
+                        dir.display()
+                    ));
+                } else if !Path::new(&recipe.game.exe).is_file() {
+                    warnings.push(format!(
+                        "resolved executable not found: {} (verify --game-dir or edit exe in {})",
+                        recipe.game.exe,
+                        output_path.display()
+                    ));
+                }
+            }
+            next_steps.push(format!("photon init {id} && photon run {id}"));
+        }
+        TemplateLaunchTarget::InPrefix { exe, .. } => {
+            if let Some(raw_src) = template.meta.recommended_from_prefix.as_deref() {
+                let src = PrefixCloneSource::parse(raw_src)?;
+                let src_pfx = match src.snapshot_id.as_deref() {
+                    Some(snap) => paths.game_snapshot_dir(&src.game_id, snap).join("pfx"),
+                    None => paths.game_prefix_dir(&src.game_id).join("pfx"),
+                };
+                if src_pfx.is_dir() {
+                    next_steps.push(format!(
+                        "photon init {id} --from-prefix {raw_src} --skip-deps"
+                    ));
+                    next_steps.push(format!("photon run {id}"));
+                } else {
+                    warnings.push(format!(
+                        "recommended base prefix '{raw_src}' was not found locally"
+                    ));
+                    let base_pfx_exists = paths.game_prefix_dir(&src.game_id).join("pfx").is_dir();
+                    if !base_pfx_exists {
+                        let base_recipe_exists = paths
+                            .recipes_dir()
+                            .join(format!("{}.toml", src.game_id))
+                            .is_file();
+                        if !base_recipe_exists {
+                            next_steps.push(format!("photon recipe apply {}", src.game_id));
+                        }
+                        next_steps.push(format!("photon init {}", src.game_id));
+                    }
+                    next_steps.push(format!(
+                        "install and sign in inside '{}', then exit cleanly",
+                        src.game_id
+                    ));
+                    if let Some(snap) = src.snapshot_id.as_deref() {
+                        next_steps.push(format!(
+                            "photon prefix snapshot create {} --name {snap}",
+                            src.game_id
+                        ));
+                    }
+                    next_steps.push(format!(
+                        "photon init {id} --from-prefix {raw_src} --skip-deps"
+                    ));
+                    next_steps.push(format!("photon run {id}"));
+                }
+            } else {
+                let host_exe = in_prefix_win_path_to_host_path(&paths.game_prefix_dir(id), exe)?;
+                if !host_exe.is_file() {
+                    next_steps.push(format!("photon init {id}"));
+                    if let Some(notes) = template
+                        .meta
+                        .notes
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                    {
+                        next_steps.push(notes.to_string());
+                    }
+                } else {
+                    next_steps.push(format!("photon run {id}"));
+                }
+            }
+        }
     }
 
     Ok(ApplyResult {
@@ -568,6 +808,7 @@ pub(crate) fn apply_recipe(
         output_path,
         sha256: actual_sha256,
         warnings,
+        next_steps,
     })
 }
 
@@ -636,6 +877,7 @@ pub(crate) fn validate_recipes_repo(repo_dir: &Path) -> Result<RepoValidationRep
         }
     }
 
+    let indexed_ids: HashSet<&str> = index.entries.iter().map(|e| e.id.as_str()).collect();
     let mut validated_ids = Vec::with_capacity(index.entries.len());
     for entry in &index.entries {
         let full = repo_dir.join(&entry.path);
@@ -701,6 +943,20 @@ pub(crate) fn validate_recipes_repo(repo_dir: &Path) -> Result<RepoValidationRep
                 mismatches.join(", ")
             )));
         }
+        if let Some(raw_src) = tmpl.meta.recommended_from_prefix.as_deref() {
+            let parsed = PrefixCloneSource::parse(raw_src).map_err(|e| {
+                PhotonError::InvalidRecipe(format!(
+                    "invalid meta.recommended_from_prefix '{raw_src}' in '{}': {e}",
+                    entry.id
+                ))
+            })?;
+            if !indexed_ids.contains(parsed.game_id.as_str()) {
+                return Err(PhotonError::InvalidRecipe(format!(
+                    "recipe '{}' references unknown base prefix '{}' (game id '{}' not found in index.toml)",
+                    entry.id, raw_src, parsed.game_id
+                )));
+            }
+        }
         validated_ids.push(entry.id.clone());
     }
 
@@ -762,7 +1018,7 @@ mod tests {
     fn repo_own_recipes_directory_passes_validate_all() {
         let repo_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("recipes");
         let report = validate_recipes_repo(&repo_dir).expect("recipes/ must be valid");
-        assert_eq!(report.entry_count, 5);
+        assert_eq!(report.entry_count, 6);
         assert!(
             report
                 .validated_ids
@@ -776,6 +1032,7 @@ mod tests {
                 .contains(&"order-of-the-sinking-star".to_string())
         );
         assert!(report.validated_ids.contains(&"moncage".to_string()));
+        assert!(report.validated_ids.contains(&"steam".to_string()));
     }
 
     #[test]
@@ -797,35 +1054,43 @@ mod tests {
         let repo_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("recipes");
 
         let index = sync_index(&paths, repo_dir.to_str().unwrap(), false).unwrap();
-        assert_eq!(index.entries.len(), 5);
+        assert_eq!(index.entries.len(), 6);
 
         let hits = search_index(&index, Some("wow64"));
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].id, "unigine-heaven");
+        let hit_ids: Vec<&str> = hits.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(hit_ids, vec!["unigine-heaven", "steam"]);
 
         let d3dmetal_hits = search_index(&index, Some("d3dmetal"));
         assert_eq!(d3dmetal_hits.len(), 1);
         assert_eq!(d3dmetal_hits[0].id, "order-of-the-sinking-star");
 
+        let launcher_hits = search_index(&index, Some("launcher"));
+        assert_eq!(launcher_hits.len(), 1);
+        assert_eq!(launcher_hits[0].id, "steam");
+
         let game_dir = tmp.path().join("my-heaven");
         let applied = apply_recipe(
             &paths,
             "unigine-heaven",
-            &game_dir,
+            Some(&game_dir),
             None,
             false,
             false,
         )
         .unwrap();
         assert!(applied.output_path.is_file());
+        assert_eq!(
+            applied.next_steps,
+            vec!["photon init unigine-heaven && photon run unigine-heaven"]
+        );
 
         // Refuses overwrite without --force
         assert!(
-            apply_recipe(&paths, "unigine-heaven", &game_dir, None, false, false).is_err()
+            apply_recipe(&paths, "unigine-heaven", Some(&game_dir), None, false, false).is_err()
         );
         // Succeeds with --force
         assert!(
-            apply_recipe(&paths, "unigine-heaven", &game_dir, None, true, false).is_ok()
+            apply_recipe(&paths, "unigine-heaven", Some(&game_dir), None, true, false).is_ok()
         );
 
         let locals = list_local_recipes(&paths).unwrap();
@@ -925,7 +1190,7 @@ backend = "builtin"
         let err = apply_recipe(
             &paths,
             "demo",
-            &tmp.path().join("game"),
+            Some(&tmp.path().join("game")),
             Some(repo.to_str().unwrap()),
             false,
             false,
@@ -933,5 +1198,319 @@ backend = "builtin"
         .expect_err("id mismatch must fail");
         assert!(err.to_string().contains("does not match index id"));
         assert!(!paths.community_index_file().exists());
+    }
+
+    #[test]
+    fn template_launch_target_validates_host_dir_and_in_prefix_exclusivity_and_security() {
+        let valid_in_prefix = r#"
+schema_version = 1
+[meta]
+id = "steam"
+name = "Steam"
+category = "launcher"
+[game]
+exe = "C:\\Program Files (x86)\\Steam\\steam.exe"
+workdir = "C:\\Program Files (x86)\\Steam"
+[engine]
+wine = "sikarugir-10.0_8"
+[graphics]
+backend = "builtin"
+"#;
+        let tmpl = RecipeTemplate::parse_toml(valid_in_prefix).expect("valid in-prefix template");
+        assert_eq!(tmpl.meta.category, RecipeCategory::Launcher);
+        assert_eq!(tmpl.meta.category.as_str(), "launcher");
+        assert!(matches!(
+            tmpl.game.launch_target().unwrap(),
+            TemplateLaunchTarget::InPrefix {
+                exe: "C:\\Program Files (x86)\\Steam\\steam.exe",
+                workdir: Some("C:\\Program Files (x86)\\Steam"),
+            }
+        ));
+
+        let both_exe = r#"
+schema_version = 1
+[meta]
+id = "demo"
+name = "Demo"
+category = "game"
+[game]
+exe = "C:\\game\\demo.exe"
+exe_rel = "demo.exe"
+[engine]
+wine = "sikarugir-10.0_8"
+[graphics]
+backend = "builtin"
+"#;
+        assert!(matches!(
+            RecipeTemplate::parse_toml(both_exe),
+            Err(PhotonError::InvalidRecipe(ref m)) if m.contains("mutually exclusive")
+        ));
+
+        let neither_exe = r#"
+schema_version = 1
+[meta]
+id = "demo"
+name = "Demo"
+category = "game"
+[game]
+args = []
+[engine]
+wine = "sikarugir-10.0_8"
+[graphics]
+backend = "builtin"
+"#;
+        assert!(matches!(
+            RecipeTemplate::parse_toml(neither_exe),
+            Err(PhotonError::InvalidRecipe(ref m)) if m.contains("either game.exe_rel or game.exe")
+        ));
+
+        let mixed_exe_and_workdir_rel = r#"
+schema_version = 1
+[meta]
+id = "demo"
+name = "Demo"
+category = "game"
+[game]
+exe = "C:\\game\\demo.exe"
+workdir_rel = "bin"
+[engine]
+wine = "sikarugir-10.0_8"
+[graphics]
+backend = "builtin"
+"#;
+        assert!(matches!(
+            RecipeTemplate::parse_toml(mixed_exe_and_workdir_rel),
+            Err(PhotonError::InvalidRecipe(ref m)) if m.contains("workdir_rel")
+        ));
+
+        let mixed_exe_rel_and_workdir = r#"
+schema_version = 1
+[meta]
+id = "demo"
+name = "Demo"
+category = "game"
+[game]
+exe_rel = "bin/demo.exe"
+workdir = "C:\\game\\bin"
+[engine]
+wine = "sikarugir-10.0_8"
+[graphics]
+backend = "builtin"
+"#;
+        assert!(matches!(
+            RecipeTemplate::parse_toml(mixed_exe_rel_and_workdir),
+            Err(PhotonError::InvalidRecipe(ref m)) if m.contains("workdir")
+        ));
+
+        for bad in [
+            "/bin/sh",
+            "Z:\\bin\\sh",
+            "D:\\game.exe",
+            "\\\\server\\share\\a.exe",
+            "C:relative\\a.exe",
+            "C:/forward/a.exe",
+            "C:\\a\\..\\b.exe",
+            "C:\\",
+            "C:\\a\\.\\b.exe",
+            "C:\\a\\\\b.exe",
+            "steam.exe",
+        ] {
+            let err = validate_in_prefix_win_path(bad, "game.exe")
+                .expect_err("expected unsafe path rejection");
+            assert!(
+                matches!(err, PhotonError::InvalidRecipe(_)),
+                "expected InvalidRecipe for {bad:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_in_prefix_recipe_without_game_dir_and_rejects_mismatched_game_dir() {
+        let tmp = TempDir::new().unwrap();
+        let paths = PhotonPaths::resolve_from_env(Some(tmp.path()), None, None, None, None).unwrap();
+        let repo_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("recipes");
+
+        sync_index(&paths, repo_dir.to_str().unwrap(), false).unwrap();
+
+        // Apply steam launcher without --game-dir
+        let steam_res = apply_recipe(&paths, "steam", None, None, false, false).unwrap();
+        assert!(steam_res.output_path.is_file());
+        assert!(
+            !steam_res
+                .warnings
+                .iter()
+                .any(|w| w.contains("game directory does not exist"))
+        );
+        assert!(
+            steam_res
+                .next_steps
+                .iter()
+                .any(|s| s == "photon init steam")
+        );
+        let steam_recipe = Recipe::from_file(&steam_res.output_path).unwrap();
+        assert_eq!(steam_recipe.game.exe, r"C:\Program Files (x86)\Steam\steam.exe");
+
+        // Apply moncage without --game-dir when steam:logged-in is absent
+        let moncage_res = apply_recipe(&paths, "moncage", None, None, false, false).unwrap();
+        let moncage_recipe = Recipe::from_file(&moncage_res.output_path).unwrap();
+        assert_eq!(
+            moncage_recipe.game.exe,
+            r"C:\Program Files (x86)\Steam\steam.exe"
+        );
+        assert!(
+            !moncage_res
+                .warnings
+                .iter()
+                .any(|w| w.contains("game directory does not exist"))
+        );
+        assert!(
+            moncage_res
+                .warnings
+                .iter()
+                .any(|w| w.contains("steam:logged-in"))
+        );
+        assert!(
+            moncage_res
+                .next_steps
+                .iter()
+                .any(|s| s.contains("photon prefix snapshot create steam --name logged-in"))
+        );
+        assert!(
+            moncage_res
+                .next_steps
+                .iter()
+                .any(|s| s == "photon init moncage --from-prefix steam:logged-in --skip-deps")
+        );
+
+        // Once steam:logged-in/pfx exists, re-applying yields direct --from-prefix with zero warnings
+        fs::create_dir_all(paths.game_snapshot_dir("steam", "logged-in").join("pfx")).unwrap();
+        let moncage_ready = apply_recipe(&paths, "moncage", None, None, true, false).unwrap();
+        assert!(
+            moncage_ready.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            moncage_ready.warnings
+        );
+        assert_eq!(
+            moncage_ready.next_steps,
+            vec![
+                "photon init moncage --from-prefix steam:logged-in --skip-deps",
+                "photon run moncage",
+            ]
+        );
+
+        // Passing --game-dir to an in-prefix template fails with InvalidInput
+        let err = apply_recipe(
+            &paths,
+            "moncage",
+            Some(&tmp.path().join("some-dir")),
+            None,
+            true,
+            false,
+        )
+        .expect_err("in-prefix template must reject --game-dir");
+        assert!(matches!(err, PhotonError::InvalidInput(_)), "got {err:?}");
+
+        // Omitting --game-dir for a host-dir template fails with InvalidInput without writing output
+        let err = apply_recipe(&paths, "celeste64", None, None, false, false)
+            .expect_err("host-dir template must require --game-dir");
+        assert!(matches!(err, PhotonError::InvalidInput(_)), "got {err:?}");
+        assert!(!paths.recipes_dir().join("celeste64.toml").exists());
+    }
+
+    #[test]
+    fn validate_recipes_repo_rejects_dangling_or_invalid_recommended_from_prefix() {
+        let write_repo = |tmpl: &str, id: &str, category: &str| -> TempDir {
+            let tmp = TempDir::new().unwrap();
+            fs::create_dir_all(tmp.path().join("games")).unwrap();
+            let path = format!("games/{id}.toml");
+            fs::write(tmp.path().join(&path), tmpl).unwrap();
+            let hash = sha256_hex_lower(tmpl.as_bytes());
+            fs::write(
+                tmp.path().join("index.toml"),
+                format!(
+                    "schema_version = 1\n[[entries]]\nid = \"{id}\"\nname = \"Test\"\ncategory = \"{category}\"\npath = \"{path}\"\nsha256 = \"{hash}\"\nwine = \"sikarugir-10.0_8\"\nbackend = \"builtin\"\narch = \"wow64\"\n"
+                ),
+            )
+            .unwrap();
+            tmp
+        };
+
+        let dangling = write_repo(
+            r#"
+schema_version = 1
+[meta]
+id = "demo"
+name = "Test"
+category = "game"
+recommended_from_prefix = "missing-launcher:logged-in"
+[game]
+exe = "C:\\Program Files (x86)\\Steam\\steam.exe"
+[engine]
+wine = "sikarugir-10.0_8"
+[graphics]
+backend = "builtin"
+[prefix]
+arch = "wow64"
+"#,
+            "demo",
+            "game",
+        );
+        let err = validate_recipes_repo(dangling.path()).expect_err("dangling ref must fail");
+        assert!(
+            matches!(err, PhotonError::InvalidRecipe(ref m) if m.contains("missing-launcher")),
+            "unexpected error: {err:?}"
+        );
+
+        let malformed = write_repo(
+            r#"
+schema_version = 1
+[meta]
+id = "demo"
+name = "Test"
+category = "game"
+recommended_from_prefix = "steam:"
+[game]
+exe = "C:\\Program Files (x86)\\Steam\\steam.exe"
+[engine]
+wine = "sikarugir-10.0_8"
+[graphics]
+backend = "builtin"
+[prefix]
+arch = "wow64"
+"#,
+            "demo",
+            "game",
+        );
+        let err = validate_recipes_repo(malformed.path()).expect_err("malformed ref must fail");
+        assert!(
+            matches!(err, PhotonError::InvalidRecipe(ref m) if m.contains("recommended_from_prefix")),
+            "unexpected error: {err:?}"
+        );
+
+        let self_ref = write_repo(
+            r#"
+schema_version = 1
+[meta]
+id = "steam"
+name = "Test"
+category = "launcher"
+recommended_from_prefix = "steam"
+[game]
+exe = "C:\\Program Files (x86)\\Steam\\steam.exe"
+[engine]
+wine = "sikarugir-10.0_8"
+[graphics]
+backend = "builtin"
+[prefix]
+arch = "wow64"
+"#,
+            "steam",
+            "launcher",
+        );
+        let err = validate_recipes_repo(self_ref.path()).expect_err("self ref must fail");
+        assert!(
+            matches!(err, PhotonError::InvalidRecipe(ref m) if m.contains("cannot reference itself")),
+            "unexpected error: {err:?}"
+        );
     }
 }

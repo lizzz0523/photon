@@ -149,13 +149,13 @@ enum RecipeCommands {
         /// Optional substring matching id, name, category, or tags
         query: Option<String>,
     },
-    /// Download, verify SHA256, and bind a community recipe template to a local game directory
+    /// Download, verify SHA256, and install a community recipe template
     Apply {
         /// Recipe template ID from index.toml
         id: String,
-        /// Local directory containing the game files
+        /// Local directory containing the game files (required for host-dir templates; forbidden for in-prefix templates)
         #[arg(long)]
-        game_dir: PathBuf,
+        game_dir: Option<PathBuf>,
         /// Optional source URL or local repo directory override (does not overwrite cache)
         #[arg(long)]
         source: Option<String>,
@@ -490,7 +490,7 @@ pub fn run() -> Result<()> {
             let res = apply_recipe(
                 &paths,
                 &id,
-                &game_dir,
+                game_dir.as_deref(),
                 source.as_deref(),
                 force,
                 !no_proxy,
@@ -504,6 +504,9 @@ pub fn run() -> Result<()> {
                 res.output_path.display(),
                 res.sha256
             );
+            for step in &res.next_steps {
+                println!("next: {step}");
+            }
             Ok(())
         }
         Commands::Recipe {
