@@ -8,14 +8,14 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::backend::{GraphicsBackend, resolve_backend};
 use crate::engine::{WineEngine, join_rel, load_wine_engine};
 use crate::error::{PhotonError, Result};
 use crate::paths::{PhotonPaths, absolutize_if_relative};
 use crate::prefix::appdefaults::{expand_app_defaults, normalize_dll_name};
-use crate::prefix::{init_recipe_prefix, kill_wineserver, wait_wineserver_with_timeout};
+use crate::prefix::{WineserverWaitOutcome, init_recipe_prefix, kill_wineserver, wait_wineserver};
 use crate::recipe::{PrefixArch, PrefixMode, Recipe, SyncMode, merge_dll_overrides};
 
 #[derive(Debug, Clone, Default)]
@@ -96,6 +96,7 @@ pub(crate) struct RunResult {
     pub(crate) exit_code: i32,
     pub(crate) timed_out: bool,
     pub(crate) interrupted: bool,
+    pub(crate) detached: bool,
     pub(crate) log_file: PathBuf,
     pub(crate) dry_run: bool,
 }
@@ -491,10 +492,30 @@ fn build_launch_plan(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SharedWaitOutcome {
+    wineserver_exited: bool,
+    detached: bool,
+    intentional_detach: bool,
+}
+
+fn handle_shared_wait_error(err: &PhotonError) -> SharedWaitOutcome {
+    warn!(
+        error = %err,
+        "wineserver -w failed in shared mode (server left running)"
+    );
+    SharedWaitOutcome {
+        wineserver_exited: false,
+        detached: false,
+        intentional_detach: false,
+    }
+}
+
 fn spawn_byte_tee<R: Read + Send + 'static, W: Write + Send + 'static>(
     mut reader: R,
     log: Arc<Mutex<File>>,
     mut mirror: Option<W>,
+    mirror_enabled: Arc<AtomicBool>,
     stream_name: &'static str,
     done_tx: mpsc::Sender<()>,
 ) -> thread::JoinHandle<()> {
@@ -515,7 +536,9 @@ fn spawn_byte_tee<R: Read + Send + 'static, W: Write + Send + 'static>(
                             warn!(stream = stream_name, error = %err, "log file mutex poisoned");
                         }
                     }
-                    if let Some(out) = mirror.as_mut() {
+                    if mirror_enabled.load(Ordering::Relaxed)
+                        && let Some(out) = mirror.as_mut()
+                    {
                         if let Err(err) = out.write_all(chunk)
                             && err.kind() != io::ErrorKind::BrokenPipe
                         {
@@ -536,19 +559,21 @@ fn spawn_byte_tee<R: Read + Send + 'static, W: Write + Send + 'static>(
 }
 
 fn execute_launch_plan(plan: &LaunchPlan, signal_flag: Arc<AtomicBool>) -> Result<RunResult> {
-    execute_launch_plan_with_shared_wait(plan, signal_flag, None)
+    execute_launch_plan_with_hooks(plan, signal_flag, None, None)
 }
 
-fn execute_launch_plan_with_shared_wait(
+fn execute_launch_plan_with_hooks(
     plan: &LaunchPlan,
     signal_flag: Arc<AtomicBool>,
     shared_wait_override: Option<Duration>,
+    notice_override: Option<(Duration, &dyn Fn())>,
 ) -> Result<RunResult> {
     if signal_flag.load(Ordering::SeqCst) {
         return Ok(RunResult {
             exit_code: 130,
             timed_out: false,
             interrupted: true,
+            detached: false,
             log_file: plan.log_file.clone(),
             dry_run: false,
         });
@@ -588,10 +613,18 @@ fn execute_launch_plan_with_shared_wait(
         source,
     })?;
 
+    let mirror_enabled = Arc::new(AtomicBool::new(true));
     let stdout_tee = child.stdout.take().map(|s| {
         let (tx, rx) = mpsc::channel();
         (
-            spawn_byte_tee(s, Arc::clone(&shared_log), Some(io::stdout()), "stdout", tx),
+            spawn_byte_tee(
+                s,
+                Arc::clone(&shared_log),
+                Some(io::stdout()),
+                Arc::clone(&mirror_enabled),
+                "stdout",
+                tx,
+            ),
             rx,
         )
     });
@@ -603,7 +636,14 @@ fn execute_launch_plan_with_shared_wait(
     let stderr_tee = child.stderr.take().map(|s| {
         let (tx, rx) = mpsc::channel();
         (
-            spawn_byte_tee(s, Arc::clone(&shared_log), stderr_mirror, "stderr", tx),
+            spawn_byte_tee(
+                s,
+                Arc::clone(&shared_log),
+                stderr_mirror,
+                Arc::clone(&mirror_enabled),
+                "stderr",
+                tx,
+            ),
             rx,
         )
     });
@@ -611,7 +651,7 @@ fn execute_launch_plan_with_shared_wait(
     let mut timed_out = false;
     let mut interrupted = false;
     let start = Instant::now();
-    let wait_result: Result<i32> = loop {
+    let mut wait_result: Result<i32> = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status.code().unwrap_or(1)),
             Ok(None) => {
@@ -645,37 +685,109 @@ fn execute_launch_plan_with_shared_wait(
     // Always tear down wineserver BEFORE joining stdout/stderr reader threads
     // in exclusive mode (or on error) to avoid pipe-inheritance deadlocks!
     let envs = plan.env_vec();
-    let wineserver_exited = match plan.prefix_mode {
+    let wait_outcome = match plan.prefix_mode {
         PrefixMode::Exclusive => {
             kill_wineserver(&plan.wineserver_bin, &envs, &plan.env_remove);
-            true
+            SharedWaitOutcome {
+                wineserver_exited: true,
+                detached: false,
+                intentional_detach: false,
+            }
         }
         PrefixMode::Shared => {
-            let wait_timeout = shared_wait_override.unwrap_or_else(|| {
-                if timed_out || interrupted {
-                    Duration::from_secs(5)
-                } else {
-                    Duration::from_secs(30)
+            if !interrupted
+                && !timed_out
+                && let Ok(primary_exit) = wait_result.as_ref().copied()
+            {
+                let (wait_timeout, timeout_from_plan) = match (shared_wait_override, plan.timeout) {
+                    (Some(ovr), Some(limit)) => {
+                        let rem = limit.saturating_sub(start.elapsed());
+                        if rem <= ovr {
+                            (Some(rem), true)
+                        } else {
+                            (Some(ovr), false)
+                        }
+                    }
+                    (Some(ovr), None) => (Some(ovr), false),
+                    (None, Some(limit)) => (Some(limit.saturating_sub(start.elapsed())), true),
+                    (None, None) => (None, false),
+                };
+
+                let default_notice_cb = move || {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "primary process exited (code={primary_exit}); waiting for shared prefix session to finish (press Ctrl+C to detach without killing Wine)..."
+                    );
+                };
+                let notice =
+                    notice_override.unwrap_or((Duration::from_millis(500), &default_notice_cb));
+
+                match wait_wineserver(
+                    &plan.wineserver_bin,
+                    &envs,
+                    &plan.env_remove,
+                    wait_timeout,
+                    Some(signal_flag.as_ref()),
+                    Some(notice),
+                ) {
+                    Ok(WineserverWaitOutcome::Exited) => SharedWaitOutcome {
+                        wineserver_exited: true,
+                        detached: false,
+                        intentional_detach: false,
+                    },
+                    Ok(WineserverWaitOutcome::Interrupted) => SharedWaitOutcome {
+                        wineserver_exited: false,
+                        detached: true,
+                        intentional_detach: true,
+                    },
+                    Ok(WineserverWaitOutcome::TimedOut) => {
+                        if timeout_from_plan {
+                            timed_out = true;
+                            wait_result = Ok(124);
+                        }
+                        SharedWaitOutcome {
+                            wineserver_exited: false,
+                            detached: true,
+                            intentional_detach: false,
+                        }
+                    }
+                    Err(ref err) => handle_shared_wait_error(err),
                 }
-            });
-            match wait_wineserver_with_timeout(
-                &plan.wineserver_bin,
-                &envs,
-                &plan.env_remove,
-                wait_timeout,
-            ) {
-                Ok(()) => true,
-                Err(err) => {
-                    warn!(error = %err, "wineserver -w timed out in shared mode (server left running)");
-                    false
+            } else {
+                let grace_timeout = shared_wait_override.or(Some(Duration::from_secs(5)));
+                match wait_wineserver(
+                    &plan.wineserver_bin,
+                    &envs,
+                    &plan.env_remove,
+                    grace_timeout,
+                    None,
+                    None,
+                ) {
+                    Ok(WineserverWaitOutcome::Exited) => SharedWaitOutcome {
+                        wineserver_exited: true,
+                        detached: false,
+                        intentional_detach: false,
+                    },
+                    Ok(WineserverWaitOutcome::TimedOut | WineserverWaitOutcome::Interrupted) => {
+                        SharedWaitOutcome {
+                            wineserver_exited: false,
+                            detached: true,
+                            intentional_detach: false,
+                        }
+                    }
+                    Err(ref err) => handle_shared_wait_error(err),
                 }
             }
         }
     };
 
+    if !wait_outcome.wineserver_exited {
+        mirror_enabled.store(false, Ordering::SeqCst);
+    }
+
     for (stream_name, tee) in [("stdout", stdout_tee), ("stderr", stderr_tee)] {
         if let Some((handle, done_rx)) = tee {
-            if wineserver_exited {
+            if wait_outcome.wineserver_exited {
                 let _ = handle.join();
             } else {
                 match done_rx.recv_timeout(Duration::from_millis(250)) {
@@ -683,10 +795,17 @@ fn execute_launch_plan_with_shared_wait(
                         let _ = handle.join();
                     }
                     Err(_) => {
-                        warn!(
-                            stream = stream_name,
-                            "detaching pipe reader thread because surviving shared-prefix process still holds descriptor open"
-                        );
+                        if wait_outcome.intentional_detach {
+                            debug!(
+                                stream = stream_name,
+                                "detaching pipe reader thread after intentional shared-prefix detach"
+                            );
+                        } else {
+                            warn!(
+                                stream = stream_name,
+                                "detaching pipe reader thread because surviving shared-prefix process still holds descriptor open"
+                            );
+                        }
                     }
                 }
             }
@@ -698,6 +817,7 @@ fn execute_launch_plan_with_shared_wait(
         exit_code,
         timed_out,
         interrupted,
+        detached: wait_outcome.detached,
         log_file: plan.log_file.clone(),
         dry_run: false,
     })
@@ -734,6 +854,7 @@ pub(crate) fn run_recipe(paths: &PhotonPaths, recipe: &Recipe, opts: RunOptions)
             exit_code: 0,
             timed_out: false,
             interrupted: false,
+            detached: false,
             log_file: plan.log_file,
             dry_run: true,
         });
@@ -1184,6 +1305,7 @@ mod tests {
 
         assert!(res.timed_out);
         assert!(!res.interrupted);
+        assert!(!res.detached);
         assert_eq!(res.exit_code, 124);
         assert!(
             elapsed < Duration::from_secs(12),
@@ -1263,6 +1385,7 @@ mod tests {
 
         assert!(res.interrupted);
         assert!(!res.timed_out);
+        assert!(!res.detached);
         assert_eq!(res.exit_code, 130);
         assert!(
             elapsed < Duration::from_secs(10),
@@ -1328,15 +1451,19 @@ mod tests {
         };
 
         let start = Instant::now();
-        let res = execute_launch_plan_with_shared_wait(
+        let res = execute_launch_plan_with_hooks(
             &plan,
             Arc::new(AtomicBool::new(false)),
             Some(Duration::from_millis(3500)),
+            None,
         )
         .expect("shared mode must return without deadlocking on open child pipes");
         let elapsed = start.elapsed();
 
         assert_eq!(res.exit_code, 0);
+        assert!(!res.timed_out);
+        assert!(!res.interrupted);
+        assert!(res.detached);
         assert!(
             elapsed < Duration::from_secs(12),
             "shared mode tee thread deadlocked: took {elapsed:?}"
@@ -1363,8 +1490,16 @@ mod tests {
         let fake_wine = tmp.path().join("wine_wait.sh");
         let fake_srv = tmp.path().join("srv_wait.sh");
         let srv_flag = tmp.path().join("srv_flag.txt");
+        let ready_file = tmp.path().join("wine_ready.txt");
 
-        fs::write(&fake_wine, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::write(
+            &fake_wine,
+            format!(
+                "#!/bin/sh\necho ready > '{}'\nexec sleep 30\n",
+                ready_file.display()
+            ),
+        )
+        .unwrap();
         fs::write(
             &fake_srv,
             format!("#!/bin/sh\necho \"$1\" > '{}'\nexit 0\n", srv_flag.display()),
@@ -1393,14 +1528,17 @@ mod tests {
 
         let flag = Arc::new(AtomicBool::new(false));
         let tf = Arc::clone(&flag);
+        let ready_clone = ready_file.clone();
         let t = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(200));
+            let _ = wait_for_pid_file(&ready_clone, Duration::from_secs(5));
             tf.store(true, Ordering::SeqCst);
         });
 
         let res = execute_launch_plan(&plan, flag).unwrap();
         t.join().unwrap();
         assert!(res.interrupted);
+        assert!(!res.timed_out);
+        assert!(!res.detached);
         assert_eq!(res.exit_code, 130);
         assert_eq!(fs::read_to_string(&srv_flag).unwrap().trim(), "-w");
 
@@ -1408,18 +1546,279 @@ mod tests {
         let pre = Arc::new(AtomicBool::new(true));
         let pre_res = execute_launch_plan(&plan, pre).unwrap();
         assert!(pre_res.interrupted);
+        assert!(!pre_res.detached);
         assert_eq!(pre_res.exit_code, 130);
     }
 
     #[cfg(unix)]
     #[test]
-    fn shared_mode_wait_timeout_never_invokes_wineserver_kill() {
+    fn shared_mode_waits_for_full_session_and_captures_post_launcher_output() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = TempDir::new().unwrap();
+        let fake_wine = tmp.path().join("wine_launcher.sh");
+        let fake_srv = tmp.path().join("srv_session.sh");
+        let calls_log = tmp.path().join("calls.log");
+        let notice_marker = tmp.path().join("notice_seen.marker");
+        let done_marker = tmp.path().join("child_done.marker");
+        let pid_file = tmp.path().join("bg.pid");
+        let _guard = PidCleanupGuard(pid_file.clone());
+
+        fs::write(
+            &fake_wine,
+            format!(
+                "#!/bin/sh\n\
+                 (\n\
+                   i=0\n\
+                   while [ ! -f '{notice}' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done\n\
+                   echo post-launcher-stdout\n\
+                   echo post-launcher-stderr >&2\n\
+                   echo done > '{done}'\n\
+                 ) &\n\
+                 echo $! > '{pid}'\n\
+                 echo primary-stdout\n\
+                 exit 0\n",
+                notice = notice_marker.display(),
+                done = done_marker.display(),
+                pid = pid_file.display(),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &fake_srv,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$1\" >> '{calls}'\n\
+                 if [ \"$1\" = \"-w\" ]; then\n\
+                   i=0\n\
+                   while [ ! -f '{done}' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done\n\
+                 fi\n\
+                 exit 0\n",
+                calls = calls_log.display(),
+                done = done_marker.display(),
+            ),
+        )
+        .unwrap();
+        for s in [&fake_wine, &fake_srv] {
+            let mut perms = fs::metadata(s).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(s, perms).unwrap();
+        }
+
+        let plan = LaunchPlan {
+            wine_bin: fake_wine,
+            wineserver_bin: fake_srv,
+            exe: "ignored".to_string(),
+            args: Vec::new(),
+            workdir: None,
+            prefix_dir: tmp.path().to_path_buf(),
+            log_file: tmp.path().join("shared_session.log"),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            prefix_mode: PrefixMode::Shared,
+            timeout: None,
+            stream_stderr: false,
+        };
+
+        let notices = AtomicUsize::new(0);
+        let notice_path = notice_marker.clone();
+        let cb = || {
+            notices.fetch_add(1, Ordering::SeqCst);
+            let _ = fs::write(&notice_path, b"seen\n");
+        };
+        let res = execute_launch_plan_with_hooks(
+            &plan,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            Some((Duration::from_millis(50), &cb)),
+        )
+        .expect("full shared session wait");
+
+        assert!(!res.detached);
+        assert!(!res.timed_out);
+        assert!(!res.interrupted);
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(notices.load(Ordering::SeqCst), 1);
+
+        let log = fs::read_to_string(&res.log_file).unwrap();
+        assert!(log.contains("primary-stdout"), "log: {log}");
+        assert!(log.contains("post-launcher-stdout"), "log: {log}");
+        assert!(log.contains("post-launcher-stderr"), "log: {log}");
+
+        let calls = fs::read_to_string(&calls_log).unwrap();
+        assert!(calls.contains("-w"), "calls: {calls}");
+        assert!(!calls.contains("-k"), "shared mode MUST NEVER call -k: {calls}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_mode_fast_exit_does_not_emit_notice() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = TempDir::new().unwrap();
+        let fake_wine = tmp.path().join("wine_fast.sh");
+        let fake_srv = tmp.path().join("srv_fast.sh");
+        fs::write(&fake_wine, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(&fake_srv, "#!/bin/sh\nexit 0\n").unwrap();
+        for s in [&fake_wine, &fake_srv] {
+            let mut perms = fs::metadata(s).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(s, perms).unwrap();
+        }
+
+        let plan = LaunchPlan {
+            wine_bin: fake_wine,
+            wineserver_bin: fake_srv,
+            exe: "ignored".to_string(),
+            args: Vec::new(),
+            workdir: None,
+            prefix_dir: tmp.path().to_path_buf(),
+            log_file: tmp.path().join("shared_fast.log"),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            prefix_mode: PrefixMode::Shared,
+            timeout: None,
+            stream_stderr: false,
+        };
+
+        let notices = AtomicUsize::new(0);
+        let cb = || {
+            notices.fetch_add(1, Ordering::SeqCst);
+        };
+        let res = execute_launch_plan_with_hooks(
+            &plan,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            Some((Duration::from_secs(5), &cb)),
+        )
+        .expect("fast shared exit");
+
+        assert!(!res.detached);
+        assert!(!res.timed_out);
+        assert!(!res.interrupted);
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(notices.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_mode_phase2_ctrl_c_detaches_without_killing_survivor_or_losing_exit_code() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = TempDir::new().unwrap();
+        let fake_wine = tmp.path().join("wine_restart.sh");
+        let fake_srv = tmp.path().join("srv_wait_block.sh");
+        let pid_file = tmp.path().join("survivor.pid");
+        let ready_marker = tmp.path().join("srv_wait_ready.marker");
+        let calls_log = tmp.path().join("calls.log");
+        let _guard = PidCleanupGuard(pid_file.clone());
+
+        fs::write(
+            &fake_wine,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nexit 42\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &fake_srv,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nif [ \"$1\" = \"-w\" ]; then\n  echo ready > '{}'\n  exec sleep 30\nfi\nexit 0\n",
+                calls_log.display(),
+                ready_marker.display()
+            ),
+        )
+        .unwrap();
+        for s in [&fake_wine, &fake_srv] {
+            let mut perms = fs::metadata(s).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(s, perms).unwrap();
+        }
+
+        let plan = LaunchPlan {
+            wine_bin: fake_wine,
+            wineserver_bin: fake_srv,
+            exe: "ignored".to_string(),
+            args: Vec::new(),
+            workdir: None,
+            prefix_dir: tmp.path().to_path_buf(),
+            log_file: tmp.path().join("shared_detach.log"),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            prefix_mode: PrefixMode::Shared,
+            timeout: None,
+            stream_stderr: false,
+        };
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let trigger_flag = Arc::clone(&flag);
+        let ready_clone = ready_marker.clone();
+        let trigger = thread::spawn(move || {
+            let _ = wait_for_pid_file(&ready_clone, Duration::from_secs(10));
+            trigger_flag.store(true, Ordering::SeqCst);
+        });
+
+        let notices = AtomicUsize::new(0);
+        let cb = || {
+            notices.fetch_add(1, Ordering::SeqCst);
+        };
+        let start = Instant::now();
+        let res = execute_launch_plan_with_hooks(
+            &plan,
+            flag,
+            None,
+            Some((Duration::from_secs(20), &cb)),
+        )
+        .expect("phase 2 detach");
+        let elapsed = start.elapsed();
+        trigger.join().unwrap();
+
+        assert!(res.detached);
+        assert!(!res.interrupted);
+        assert!(!res.timed_out);
+        assert_eq!(res.exit_code, 42);
+        assert_eq!(notices.load(Ordering::SeqCst), 0);
+        assert!(elapsed < Duration::from_secs(15), "detach took too long: {elapsed:?}");
+
+        let calls = fs::read_to_string(&calls_log).unwrap();
+        assert!(calls.contains("-w"), "calls: {calls}");
+        assert!(!calls.contains("-k"), "shared mode MUST NEVER call -k: {calls}");
+
+        let survivor_pid = wait_for_pid_file(&pid_file, Duration::from_secs(1));
+        let alive = Command::new("/bin/kill")
+            .args(["-0", &survivor_pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(alive, "surviving child pid {survivor_pid} must stay alive on detach");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_mode_phase2_plan_timeout_sets_124_and_leaves_survivor_alive() {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = TempDir::new().unwrap();
-        let fake_srv = tmp.path().join("srv_hang.sh");
-        let calls_log = tmp.path().join("srv_calls.log");
+        let fake_wine = tmp.path().join("wine_fast_bg.sh");
+        let fake_srv = tmp.path().join("srv_slow_timeout.sh");
+        let pid_file = tmp.path().join("survivor_timeout.pid");
+        let calls_log = tmp.path().join("calls.log");
+        let _guard = PidCleanupGuard(pid_file.clone());
 
+        fs::write(
+            &fake_wine,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nexit 0\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
         fs::write(
             &fake_srv,
             format!(
@@ -1428,29 +1827,392 @@ mod tests {
             ),
         )
         .unwrap();
-        let mut perms = fs::metadata(&fake_srv).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake_srv, perms).unwrap();
+        for s in [&fake_wine, &fake_srv] {
+            let mut perms = fs::metadata(s).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(s, perms).unwrap();
+        }
+
+        let plan = LaunchPlan {
+            wine_bin: fake_wine,
+            wineserver_bin: fake_srv,
+            exe: "ignored".to_string(),
+            args: Vec::new(),
+            workdir: None,
+            prefix_dir: tmp.path().to_path_buf(),
+            log_file: tmp.path().join("shared_p2_timeout.log"),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            prefix_mode: PrefixMode::Shared,
+            timeout: Some(Duration::from_secs(2)),
+            stream_stderr: false,
+        };
 
         let start = Instant::now();
-        let err = wait_wineserver_with_timeout(
-            &fake_srv,
-            &[],
-            &[],
-            Duration::from_millis(3500),
-        )
-        .expect_err("wait should time out");
+        let res = execute_launch_plan(&plan, Arc::new(AtomicBool::new(false)))
+            .expect("phase 2 timeout");
         let elapsed = start.elapsed();
 
-        assert!(err.to_string().contains("timed out"), "err: {err}");
-        assert!(
-            elapsed < Duration::from_secs(12),
-            "expected prompt waiter kill, took {elapsed:?}"
-        );
-        let calls = fs::read_to_string(&calls_log)
-            .unwrap_or_else(|e| panic!("missing {}: {e} (elapsed={elapsed:?}, err={err})", calls_log.display()));
+        assert!(res.timed_out);
+        assert!(res.detached);
+        assert!(!res.interrupted);
+        assert_eq!(res.exit_code, 124);
+        assert!(elapsed < Duration::from_secs(10), "timeout took too long: {elapsed:?}");
+
+        let calls = fs::read_to_string(&calls_log).unwrap();
         assert!(calls.contains("-w"), "calls: {calls}");
-        assert!(!calls.contains("-k"), "shared waiter MUST NEVER invoke -k: {calls}");
+        assert!(!calls.contains("-k"), "shared mode MUST NEVER call -k: {calls}");
+
+        let survivor_pid = wait_for_pid_file(&pid_file, Duration::from_secs(1));
+        let alive = Command::new("/bin/kill")
+            .args(["-0", &survivor_pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(alive, "surviving child pid {survivor_pid} must stay alive on timeout");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_mode_wineserver_wait_error_preserves_exit_code_and_detached_false() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let fake_wine = tmp.path().join("wine_exit7_bg.sh");
+        let fake_srv = tmp.path().join("srv_err2.sh");
+        let pid_file = tmp.path().join("survivor_err.pid");
+        let calls_log = tmp.path().join("calls.log");
+        let _guard = PidCleanupGuard(pid_file.clone());
+
+        fs::write(
+            &fake_wine,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nexit 7\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &fake_srv,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nexit 2\n",
+                calls_log.display()
+            ),
+        )
+        .unwrap();
+        for s in [&fake_wine, &fake_srv] {
+            let mut perms = fs::metadata(s).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(s, perms).unwrap();
+        }
+
+        let plan = LaunchPlan {
+            wine_bin: fake_wine,
+            wineserver_bin: fake_srv,
+            exe: "ignored".to_string(),
+            args: Vec::new(),
+            workdir: None,
+            prefix_dir: tmp.path().to_path_buf(),
+            log_file: tmp.path().join("shared_err.log"),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            prefix_mode: PrefixMode::Shared,
+            timeout: None,
+            stream_stderr: false,
+        };
+
+        let start = Instant::now();
+        let res = execute_launch_plan(&plan, Arc::new(AtomicBool::new(false)))
+            .expect("wineserver -w error must not mask primary exit");
+        let elapsed = start.elapsed();
+
+        assert!(!res.detached);
+        assert!(!res.timed_out);
+        assert!(!res.interrupted);
+        assert_eq!(res.exit_code, 7);
+        assert!(elapsed < Duration::from_secs(15), "pipe cleanup took too long: {elapsed:?}");
+        let calls = fs::read_to_string(&calls_log).unwrap();
+        assert!(calls.contains("-w"), "calls: {calls}");
+        assert!(!calls.contains("-k"), "shared mode MUST NEVER call -k: {calls}");
+        let _ = wait_for_pid_file(&pid_file, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn spawn_byte_tee_stops_mirroring_when_disabled_but_keeps_logging() {
+        struct ChannelReader(mpsc::Receiver<Vec<u8>>);
+        impl Read for ChannelReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.0.recv() {
+                    Ok(chunk) => {
+                        let n = chunk.len().min(buf.len());
+                        buf[..n].copy_from_slice(&chunk[..n]);
+                        Ok(n)
+                    }
+                    Err(_) => Ok(0),
+                }
+            }
+        }
+
+        struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.extend_from_slice(buf);
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let log_path = tmp.path().join("tee.log");
+        let log_file = Arc::new(Mutex::new(File::create(&log_path).unwrap()));
+        let mirror_buf = Arc::new(Mutex::new(Vec::new()));
+        let mirror_enabled = Arc::new(AtomicBool::new(true));
+        let (chunk_tx, chunk_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let handle = spawn_byte_tee(
+            ChannelReader(chunk_rx),
+            Arc::clone(&log_file),
+            Some(SharedWriter(Arc::clone(&mirror_buf))),
+            Arc::clone(&mirror_enabled),
+            "stdout",
+            done_tx,
+        );
+
+        chunk_tx.send(b"before\n".to_vec()).unwrap();
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(5) {
+            if mirror_buf
+                .lock()
+                .map(|b| b.as_slice() == b"before\n")
+                .unwrap_or(false)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&mirror_buf.lock().unwrap()),
+            "before\n"
+        );
+
+        mirror_enabled.store(false, Ordering::SeqCst);
+        chunk_tx.send(b"after\n".to_vec()).unwrap();
+        drop(chunk_tx);
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        handle.join().unwrap();
+
+        let mirrored = String::from_utf8_lossy(&mirror_buf.lock().unwrap()).to_string();
+        assert!(mirrored.contains("before\n"), "mirrored: {mirrored:?}");
+        assert!(!mirrored.contains("after\n"), "mirrored: {mirrored:?}");
+
+        let logged = fs::read_to_string(&log_path).unwrap();
+        assert_eq!(logged, "before\nafter\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_mode_phase1_interrupt_grace_timeout_sets_detached_and_keeps_130() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let fake_wine = tmp.path().join("wine_p1_int.sh");
+        let fake_srv = tmp.path().join("srv_p1_int_hang.sh");
+        let ready_marker = tmp.path().join("wine_ready.marker");
+        let calls_log = tmp.path().join("calls.log");
+
+        fs::write(
+            &fake_wine,
+            format!(
+                "#!/bin/sh\necho ready > '{}'\nexec sleep 30\n",
+                ready_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &fake_srv,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nif [ \"$1\" = \"-w\" ]; then exec sleep 30; fi\nexit 0\n",
+                calls_log.display()
+            ),
+        )
+        .unwrap();
+        for s in [&fake_wine, &fake_srv] {
+            let mut perms = fs::metadata(s).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(s, perms).unwrap();
+        }
+
+        let plan = LaunchPlan {
+            wine_bin: fake_wine,
+            wineserver_bin: fake_srv,
+            exe: "ignored".to_string(),
+            args: Vec::new(),
+            workdir: None,
+            prefix_dir: tmp.path().to_path_buf(),
+            log_file: tmp.path().join("p1_int_grace.log"),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            prefix_mode: PrefixMode::Shared,
+            timeout: None,
+            stream_stderr: false,
+        };
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let trigger_flag = Arc::clone(&flag);
+        let ready_clone = ready_marker.clone();
+        let trigger = thread::spawn(move || {
+            let _ = wait_for_pid_file(&ready_clone, Duration::from_secs(10));
+            trigger_flag.store(true, Ordering::SeqCst);
+        });
+
+        let start = Instant::now();
+        let res = execute_launch_plan_with_hooks(
+            &plan,
+            flag,
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .expect("phase 1 interrupt grace timeout");
+        let elapsed = start.elapsed();
+        trigger.join().unwrap();
+
+        assert!(res.interrupted);
+        assert!(!res.timed_out);
+        assert!(res.detached);
+        assert_eq!(res.exit_code, 130);
+        assert!(elapsed < Duration::from_secs(10), "took too long: {elapsed:?}");
+
+        let calls = fs::read_to_string(&calls_log).unwrap();
+        assert!(calls.contains("-w"), "calls: {calls}");
+        assert!(!calls.contains("-k"), "shared mode MUST NEVER call -k: {calls}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_mode_phase1_timeout_grace_timeout_sets_detached_and_keeps_124() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let fake_wine = tmp.path().join("wine_p1_to.sh");
+        let fake_srv = tmp.path().join("srv_p1_to_hang.sh");
+        let calls_log = tmp.path().join("calls.log");
+
+        fs::write(&fake_wine, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::write(
+            &fake_srv,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nif [ \"$1\" = \"-w\" ]; then exec sleep 30; fi\nexit 0\n",
+                calls_log.display()
+            ),
+        )
+        .unwrap();
+        for s in [&fake_wine, &fake_srv] {
+            let mut perms = fs::metadata(s).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(s, perms).unwrap();
+        }
+
+        let plan = LaunchPlan {
+            wine_bin: fake_wine,
+            wineserver_bin: fake_srv,
+            exe: "ignored".to_string(),
+            args: Vec::new(),
+            workdir: None,
+            prefix_dir: tmp.path().to_path_buf(),
+            log_file: tmp.path().join("p1_to_grace.log"),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            prefix_mode: PrefixMode::Shared,
+            timeout: Some(Duration::from_millis(500)),
+            stream_stderr: false,
+        };
+
+        let start = Instant::now();
+        let res = execute_launch_plan_with_hooks(
+            &plan,
+            Arc::new(AtomicBool::new(false)),
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .expect("phase 1 timeout grace timeout");
+        let elapsed = start.elapsed();
+
+        assert!(res.timed_out);
+        assert!(!res.interrupted);
+        assert!(res.detached);
+        assert_eq!(res.exit_code, 124);
+        assert!(elapsed < Duration::from_secs(10), "took too long: {elapsed:?}");
+
+        let calls = fs::read_to_string(&calls_log).unwrap();
+        assert!(calls.contains("-w"), "calls: {calls}");
+        assert!(!calls.contains("-k"), "shared mode MUST NEVER call -k: {calls}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_mode_plan_timeout_shares_budget_across_phase1_and_phase2() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let fake_wine = tmp.path().join("wine_slow_budget.sh");
+        let fake_srv = tmp.path().join("srv_budget_hang.sh");
+        let calls_log = tmp.path().join("calls.log");
+
+        // Phase 1 spends ~2s before exiting 0; Phase 2 must only receive the remaining ~2s.
+        fs::write(&fake_wine, "#!/bin/sh\nsleep 2\nexit 0\n").unwrap();
+        fs::write(
+            &fake_srv,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nif [ \"$1\" = \"-w\" ]; then exec sleep 30; fi\nexit 0\n",
+                calls_log.display()
+            ),
+        )
+        .unwrap();
+        for s in [&fake_wine, &fake_srv] {
+            let mut perms = fs::metadata(s).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(s, perms).unwrap();
+        }
+
+        let plan = LaunchPlan {
+            wine_bin: fake_wine,
+            wineserver_bin: fake_srv,
+            exe: "ignored".to_string(),
+            args: Vec::new(),
+            workdir: None,
+            prefix_dir: tmp.path().to_path_buf(),
+            log_file: tmp.path().join("budget_shared.log"),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            prefix_mode: PrefixMode::Shared,
+            timeout: Some(Duration::from_secs(4)),
+            stream_stderr: false,
+        };
+
+        let start = Instant::now();
+        let res = execute_launch_plan(&plan, Arc::new(AtomicBool::new(false)))
+            .expect("plan timeout must be shared across Phase 1 and Phase 2");
+        let elapsed = start.elapsed();
+
+        assert!(res.timed_out);
+        assert!(res.detached);
+        assert!(!res.interrupted);
+        assert_eq!(res.exit_code, 124);
+        assert!(
+            elapsed < Duration::from_millis(5500),
+            "expected Phase 2 to use remaining ~2s budget (total ~4s), not a fresh 4s (>=6s); took {elapsed:?}"
+        );
+
+        let calls = fs::read_to_string(&calls_log).unwrap();
+        assert!(calls.contains("-w"), "calls: {calls}");
+        assert!(!calls.contains("-k"), "shared mode MUST NEVER call -k: {calls}");
     }
 
     #[test]
@@ -1684,7 +2446,7 @@ mod tests {
             env: BTreeMap::new(),
             env_remove: vec!["WINELOADER".to_string()],
             prefix_mode: PrefixMode::Shared,
-            timeout: Some(Duration::from_secs(5)),
+            timeout: Some(Duration::from_secs(15)),
             stream_stderr: false,
         };
 
@@ -1692,6 +2454,7 @@ mod tests {
             .expect("run shared mode");
         assert!(!res.timed_out);
         assert!(!res.interrupted);
+        assert!(!res.detached);
         assert_eq!(res.exit_code, 7);
         assert_eq!(
             fs::read_to_string(&srv_flag).unwrap().trim(),

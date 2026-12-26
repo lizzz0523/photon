@@ -29,7 +29,7 @@ use crate::prefix::snapshot::{
     SnapshotMetadata, create_snapshot, list_snapshots, remove_snapshot, restore_snapshot,
 };
 use crate::recipe::Recipe;
-use crate::runner::{RunOptions, install_signal_handler, run_recipe};
+use crate::runner::{RunOptions, RunResult, install_signal_handler, run_recipe};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -916,32 +916,7 @@ fn execute_tui_action(
             // Reset signal flag after child exits so interrupting a game returns to the TUI.
             signal_flag.store(false, Ordering::SeqCst);
             let _ = terminal.clear();
-            match run_res {
-                Ok(res) if res.interrupted => {
-                    state.status = format!(
-                        "Interrupted (exit {}, log={})",
-                        res.exit_code,
-                        res.log_file.display()
-                    );
-                }
-                Ok(res) if res.timed_out => {
-                    state.status = format!(
-                        "Timed out (exit {}, log={})",
-                        res.exit_code,
-                        res.log_file.display()
-                    );
-                }
-                Ok(res) => {
-                    state.status = format!(
-                        "Finished (exit={}, log={})",
-                        res.exit_code,
-                        res.log_file.display()
-                    );
-                }
-                Err(err) => {
-                    state.status = format!("Run failed: {err}");
-                }
-            }
+            state.status = format_run_status(&run_res);
             state.refresh(paths);
             Ok(())
         }
@@ -981,6 +956,50 @@ fn execute_tui_action(
             }
             Ok(())
         }
+    }
+}
+
+fn format_run_status(run_res: &Result<RunResult>) -> String {
+    match run_res {
+        Ok(res) if res.interrupted => {
+            let shared_note = if res.detached {
+                ", shared prefix still running"
+            } else {
+                ""
+            };
+            format!(
+                "Interrupted (exit {}{shared_note}, log={})",
+                res.exit_code,
+                res.log_file.display()
+            )
+        }
+        Ok(res) if res.timed_out => {
+            let shared_note = if res.detached {
+                ", shared prefix still running"
+            } else {
+                ""
+            };
+            format!(
+                "Timed out (exit {}{shared_note}, log={})",
+                res.exit_code,
+                res.log_file.display()
+            )
+        }
+        Ok(res) if res.detached => {
+            format!(
+                "Detached (shared prefix still running, primary exit={}, log={})",
+                res.exit_code,
+                res.log_file.display()
+            )
+        }
+        Ok(res) => {
+            format!(
+                "Finished (exit={}, log={})",
+                res.exit_code,
+                res.log_file.display()
+            )
+        }
+        Err(err) => format!("Run failed: {err}"),
     }
 }
 
@@ -1251,5 +1270,81 @@ mod tests {
         assert!(state.path_label.contains("PHOTON_HOME="));
         assert!(state.recipes.is_empty());
         assert!(!state.doctor.checks.is_empty());
+    }
+
+    #[test]
+    fn format_run_status_handles_all_outcomes() {
+        let log = PathBuf::from("/tmp/run.log");
+
+        assert_eq!(
+            format_run_status(&Ok(RunResult {
+                exit_code: 130,
+                timed_out: false,
+                interrupted: true,
+                detached: false,
+                log_file: log.clone(),
+                dry_run: false,
+            })),
+            "Interrupted (exit 130, log=/tmp/run.log)"
+        );
+        assert_eq!(
+            format_run_status(&Ok(RunResult {
+                exit_code: 130,
+                timed_out: false,
+                interrupted: true,
+                detached: true,
+                log_file: log.clone(),
+                dry_run: false,
+            })),
+            "Interrupted (exit 130, shared prefix still running, log=/tmp/run.log)"
+        );
+        assert_eq!(
+            format_run_status(&Ok(RunResult {
+                exit_code: 124,
+                timed_out: true,
+                interrupted: false,
+                detached: false,
+                log_file: log.clone(),
+                dry_run: false,
+            })),
+            "Timed out (exit 124, log=/tmp/run.log)"
+        );
+        assert_eq!(
+            format_run_status(&Ok(RunResult {
+                exit_code: 124,
+                timed_out: true,
+                interrupted: false,
+                detached: true,
+                log_file: log.clone(),
+                dry_run: false,
+            })),
+            "Timed out (exit 124, shared prefix still running, log=/tmp/run.log)"
+        );
+        assert_eq!(
+            format_run_status(&Ok(RunResult {
+                exit_code: 42,
+                timed_out: false,
+                interrupted: false,
+                detached: true,
+                log_file: log.clone(),
+                dry_run: false,
+            })),
+            "Detached (shared prefix still running, primary exit=42, log=/tmp/run.log)"
+        );
+        assert_eq!(
+            format_run_status(&Ok(RunResult {
+                exit_code: 0,
+                timed_out: false,
+                interrupted: false,
+                detached: false,
+                log_file: log,
+                dry_run: false,
+            })),
+            "Finished (exit=0, log=/tmp/run.log)"
+        );
+        assert_eq!(
+            format_run_status(&Err(PhotonError::InvalidInput("boom".to_string()))),
+            "Run failed: invalid input: boom"
+        );
     }
 }

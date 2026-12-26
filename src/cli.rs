@@ -28,7 +28,7 @@ use crate::prefix::{
     init_recipe_prefix_with_options, remove_prefix, reset_prefix,
 };
 use crate::recipe::{GraphicsBackendKind, Recipe, validate_game_id, validate_id};
-use crate::runner::{RunOptions, run_recipe};
+use crate::runner::{RunOptions, RunResult, run_recipe};
 use crate::tui::run_tui;
 
 #[derive(Debug, Parser)]
@@ -801,46 +801,11 @@ pub fn run() -> Result<()> {
                     extra_args,
                 },
             )?;
-            if result.dry_run {
-                return Ok(());
+            let (message, outcome) = finalize_run_result(&parsed.game.id, timeout, &result);
+            if let Some(msg) = message {
+                eprintln!("{msg}");
             }
-            if result.interrupted {
-                return Err(PhotonError::ExitStatus {
-                    code: 130,
-                    details: format!(
-                        "interrupted by signal (exit 130); log: {}",
-                        result.log_file.display()
-                    ),
-                });
-            }
-            if result.timed_out {
-                return Err(PhotonError::ExitStatus {
-                    code: 124,
-                    details: format!(
-                        "timed out after {}s (exit 124); log: {}",
-                        timeout.unwrap_or(0),
-                        result.log_file.display()
-                    ),
-                });
-            }
-            eprintln!(
-                "photon run finished: exit={} log={}",
-                result.exit_code,
-                result.log_file.display()
-            );
-            if result.exit_code == 0 {
-                Ok(())
-            } else {
-                Err(PhotonError::ExitStatus {
-                    code: result.exit_code,
-                    details: format!(
-                        "run {} failed with exit code {} (log: {})",
-                        parsed.game.id,
-                        result.exit_code,
-                        result.log_file.display()
-                    ),
-                })
-            }
+            outcome
         }
         Commands::Prefix {
             command: PrefixCommands::Rm { game_id },
@@ -1072,6 +1037,74 @@ pub fn run() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn finalize_run_result(
+    game_id: &str,
+    timeout: Option<u64>,
+    result: &RunResult,
+) -> (Option<String>, Result<()>) {
+    if result.dry_run {
+        return (None, Ok(()));
+    }
+    let shared_suffix = if result.detached {
+        "; shared prefix left running"
+    } else {
+        ""
+    };
+    if result.interrupted {
+        return (
+            None,
+            Err(PhotonError::ExitStatus {
+                code: 130,
+                details: format!(
+                    "interrupted by signal (exit 130){shared_suffix}; log: {}",
+                    result.log_file.display()
+                ),
+            }),
+        );
+    }
+    if result.timed_out {
+        return (
+            None,
+            Err(PhotonError::ExitStatus {
+                code: 124,
+                details: format!(
+                    "timed out after {}s (exit 124){shared_suffix}; log: {}",
+                    timeout.unwrap_or(0),
+                    result.log_file.display()
+                ),
+            }),
+        );
+    }
+    if result.detached {
+        return (
+            Some(format!(
+                "photon run detached: shared prefix session still running (primary exit={}, log={})",
+                result.exit_code,
+                result.log_file.display()
+            )),
+            Ok(()),
+        );
+    }
+    let msg = format!(
+        "photon run finished: exit={} log={}",
+        result.exit_code,
+        result.log_file.display()
+    );
+    let outcome = if result.exit_code == 0 {
+        Ok(())
+    } else {
+        Err(PhotonError::ExitStatus {
+            code: result.exit_code,
+            details: format!(
+                "run {game_id} failed with exit code {} (log: {})",
+                result.exit_code,
+                result.log_file.display()
+            ),
+        })
+    };
+    (Some(msg), outcome)
 }
 
 fn parse_workers(raw: &str) -> std::result::Result<usize, String> {
@@ -1423,5 +1456,131 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn finalize_run_result_handles_all_outcomes() {
+        let log = PathBuf::from("/tmp/game.log");
+
+        // dry_run
+        let dry = RunResult {
+            exit_code: 0,
+            timed_out: false,
+            interrupted: false,
+            detached: false,
+            log_file: log.clone(),
+            dry_run: true,
+        };
+        let (msg, res) = finalize_run_result("demo", None, &dry);
+        assert!(msg.is_none());
+        assert!(res.is_ok());
+
+        // interrupted (exclusive & shared detached)
+        for detached in [false, true] {
+            let r = RunResult {
+                exit_code: 130,
+                timed_out: false,
+                interrupted: true,
+                detached,
+                log_file: log.clone(),
+                dry_run: false,
+            };
+            let (msg, res) = finalize_run_result("demo", None, &r);
+            assert!(msg.is_none());
+            match res.expect_err("interrupted must err") {
+                PhotonError::ExitStatus { code, details } => {
+                    assert_eq!(code, 130);
+                    assert_eq!(
+                        details.contains("; shared prefix left running"),
+                        detached,
+                        "details: {details}"
+                    );
+                    assert!(details.contains("/tmp/game.log"), "details: {details}");
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+        }
+
+        // timed_out (exclusive & shared detached)
+        for detached in [false, true] {
+            let r = RunResult {
+                exit_code: 124,
+                timed_out: true,
+                interrupted: false,
+                detached,
+                log_file: log.clone(),
+                dry_run: false,
+            };
+            let (msg, res) = finalize_run_result("demo", Some(45), &r);
+            assert!(msg.is_none());
+            match res.expect_err("timed_out must err") {
+                PhotonError::ExitStatus { code, details } => {
+                    assert_eq!(code, 124);
+                    assert!(details.contains("45s"), "details: {details}");
+                    assert_eq!(
+                        details.contains("; shared prefix left running"),
+                        detached,
+                        "details: {details}"
+                    );
+                    assert!(details.contains("/tmp/game.log"), "details: {details}");
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+        }
+
+        // detached with non-zero primary exit -> Ok(())
+        let detached = RunResult {
+            exit_code: 42,
+            timed_out: false,
+            interrupted: false,
+            detached: true,
+            log_file: log.clone(),
+            dry_run: false,
+        };
+        let (msg, res) = finalize_run_result("steam", None, &detached);
+        assert!(res.is_ok());
+        assert_eq!(
+            msg.as_deref(),
+            Some("photon run detached: shared prefix session still running (primary exit=42, log=/tmp/game.log)")
+        );
+
+        // normal exit 0 -> Ok(())
+        let ok = RunResult {
+            exit_code: 0,
+            timed_out: false,
+            interrupted: false,
+            detached: false,
+            log_file: log.clone(),
+            dry_run: false,
+        };
+        let (msg, res) = finalize_run_result("demo", None, &ok);
+        assert!(res.is_ok());
+        assert_eq!(
+            msg.as_deref(),
+            Some("photon run finished: exit=0 log=/tmp/game.log")
+        );
+
+        // normal non-zero exit -> Err(ExitStatus)
+        let fail = RunResult {
+            exit_code: 7,
+            timed_out: false,
+            interrupted: false,
+            detached: false,
+            log_file: log,
+            dry_run: false,
+        };
+        let (msg, res) = finalize_run_result("demo", None, &fail);
+        assert_eq!(
+            msg.as_deref(),
+            Some("photon run finished: exit=7 log=/tmp/game.log")
+        );
+        match res.expect_err("non-zero must err") {
+            PhotonError::ExitStatus { code, details } => {
+                assert_eq!(code, 7);
+                assert!(details.contains("demo"), "details: {details}");
+                assert!(details.contains("/tmp/game.log"), "details: {details}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }

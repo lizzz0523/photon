@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -268,14 +269,35 @@ pub(crate) fn kill_wineserver(
     }
 }
 
-/// Wait for `wineserver -w` with a bounded timeout. On timeout, kills ONLY the
-/// waiter process and NEVER invokes `wineserver -k` (safe for `PrefixMode::Shared`).
-pub(crate) fn wait_wineserver_with_timeout(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WineserverWaitOutcome {
+    /// `wineserver -w` exited with status 0 (all processes in the prefix have exited).
+    Exited,
+    /// `interrupt` became true while waiting; only the waiter process was killed, wineserver left running.
+    Interrupted,
+    /// Bounded `timeout` expired while waiting; only the waiter process was killed, wineserver left running.
+    TimedOut,
+}
+
+/// Wait for `wineserver -w`, optionally bounded by `timeout` and/or cancellable via `interrupt`.
+/// If `notice` is `Some((delay, callback))` and `wineserver -w` is still running after `delay`,
+/// `callback` is invoked once (never invoked if exited, interrupted, or timed out first).
+/// On timeout or interrupt, kills ONLY the waiter process and NEVER invokes `wineserver -k`.
+pub(crate) fn wait_wineserver(
     wineserver_bin: &Path,
     envs: &[(String, String)],
     env_remove: &[String],
-    timeout: Duration,
-) -> Result<()> {
+    timeout: Option<Duration>,
+    interrupt: Option<&AtomicBool>,
+    notice: Option<(Duration, &dyn Fn())>,
+) -> Result<WineserverWaitOutcome> {
+    if interrupt.is_some_and(|f| f.load(Ordering::SeqCst)) {
+        return Ok(WineserverWaitOutcome::Interrupted);
+    }
+    if timeout == Some(Duration::ZERO) {
+        return Ok(WineserverWaitOutcome::TimedOut);
+    }
+
     let mut cmd = Command::new(wineserver_bin);
     cmd.arg("-w")
         .stdin(Stdio::null())
@@ -288,17 +310,36 @@ pub(crate) fn wait_wineserver_with_timeout(
         cmd.env(k, v);
     }
 
-    let mut child = cmd.spawn().map_err(|source| PhotonError::Io {
+    struct WaiterGuard {
+        child: Child,
+        reaped: bool,
+    }
+    impl Drop for WaiterGuard {
+        fn drop(&mut self) {
+            if !self.reaped {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+    }
+
+    let child = cmd.spawn().map_err(|source| PhotonError::Io {
         path: wineserver_bin.to_path_buf(),
         source,
     })?;
+    let mut guard = WaiterGuard {
+        child,
+        reaped: false,
+    };
 
     let start = Instant::now();
+    let mut notice_emitted = false;
     loop {
-        match child.try_wait() {
+        match guard.child.try_wait() {
             Ok(Some(status)) => {
+                guard.reaped = true;
                 if status.success() {
-                    return Ok(());
+                    return Ok(WineserverWaitOutcome::Exited);
                 }
                 return Err(PhotonError::CommandFailed {
                     cmd: format!("{} -w", wineserver_bin.display()),
@@ -306,19 +347,23 @@ pub(crate) fn wait_wineserver_with_timeout(
                 });
             }
             Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(PhotonError::CommandFailed {
-                        cmd: format!("{} -w", wineserver_bin.display()),
-                        details: format!("timed out after {}s", timeout.as_secs()),
-                    });
+                if interrupt.is_some_and(|f| f.load(Ordering::SeqCst)) {
+                    return Ok(WineserverWaitOutcome::Interrupted);
+                }
+                if timeout.is_some_and(|limit| start.elapsed() >= limit) {
+                    return Ok(WineserverWaitOutcome::TimedOut);
+                }
+                if !notice_emitted
+                    && let Some((delay, cb)) = notice
+                    && start.elapsed() >= delay
+                {
+                    notice_emitted = true;
+                    cb();
+                    continue;
                 }
                 thread::sleep(Duration::from_millis(50));
             }
             Err(source) => {
-                let _ = child.kill();
-                let _ = child.wait();
                 return Err(PhotonError::Io {
                     path: wineserver_bin.to_path_buf(),
                     source,
@@ -3660,5 +3705,341 @@ mod tests {
             calls.contains(&expected_fail_call),
             "expected reg add call even on non-fatal failure, log:\n{calls}"
         );
+    }
+
+    #[cfg(unix)]
+    struct KillPidFileGuard(PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for KillPidFileGuard {
+        fn drop(&mut self) {
+            if let Ok(raw) = fs::read_to_string(&self.0) {
+                let pid = raw.trim();
+                if !pid.is_empty() {
+                    let _ = Command::new("/bin/kill")
+                        .args(["-9", pid])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, body).expect("write script");
+        let mut perms = fs::metadata(path).expect("stat script").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).expect("chmod script");
+    }
+
+    #[cfg(unix)]
+    fn wait_for_file(path: &Path, limit: Duration) -> String {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            if let Ok(content) = fs::read_to_string(path)
+                && !content.trim().is_empty()
+            {
+                return content;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for non-empty file {}", path.display());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_wineserver_exited_and_nonzero_exit() {
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let srv_ok = tmp.path().join("srv_ok.sh");
+        let srv_fail = tmp.path().join("srv_fail.sh");
+        let calls_log = tmp.path().join("calls.log");
+        write_executable(
+            &srv_ok,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nexit 0\n",
+                calls_log.display()
+            ),
+        );
+        write_executable(
+            &srv_fail,
+            "#!/bin/sh\nexit 2\n",
+        );
+
+        let notices = AtomicUsize::new(0);
+        let cb = || {
+            notices.fetch_add(1, Ordering::SeqCst);
+        };
+        let outcome = wait_wineserver(
+            &srv_ok,
+            &[],
+            &[],
+            Some(Duration::from_secs(15)),
+            None,
+            Some((Duration::from_secs(15), &cb)),
+        )
+        .expect("exit 0 should succeed");
+        assert_eq!(outcome, WineserverWaitOutcome::Exited);
+        assert_eq!(notices.load(Ordering::SeqCst), 0);
+        let calls = fs::read_to_string(&calls_log).expect("read calls");
+        assert_eq!(calls.lines().collect::<Vec<_>>(), vec!["-w"]);
+
+        let err = wait_wineserver(&srv_fail, &[], &[], Some(Duration::from_secs(5)), None, None)
+            .expect_err("non-zero exit should return CommandFailed");
+        assert!(
+            matches!(err, PhotonError::CommandFailed { .. }),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_wineserver_short_circuits_without_spawning() {
+        let tmp = TempDir::new().expect("tempdir");
+        let srv = tmp.path().join("srv_never.sh");
+        let calls_log = tmp.path().join("calls.log");
+        write_executable(
+            &srv,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nexit 0\n",
+                calls_log.display()
+            ),
+        );
+
+        let pre_interrupt = AtomicBool::new(true);
+        let outcome = wait_wineserver(
+            &srv,
+            &[],
+            &[],
+            Some(Duration::from_secs(5)),
+            Some(&pre_interrupt),
+            None,
+        )
+        .expect("pre-set interrupt");
+        assert_eq!(outcome, WineserverWaitOutcome::Interrupted);
+        assert!(!calls_log.exists(), "must not spawn wineserver when already interrupted");
+
+        let outcome = wait_wineserver(&srv, &[], &[], Some(Duration::ZERO), None, None)
+            .expect("zero timeout");
+        assert_eq!(outcome, WineserverWaitOutcome::TimedOut);
+        assert!(!calls_log.exists(), "must not spawn wineserver when timeout is zero");
+
+        // When both interrupt and zero timeout are set, interrupt takes precedence (still no spawn).
+        let outcome = wait_wineserver(
+            &srv,
+            &[],
+            &[],
+            Some(Duration::ZERO),
+            Some(&pre_interrupt),
+            None,
+        )
+        .expect("interrupt takes precedence over zero timeout");
+        assert_eq!(outcome, WineserverWaitOutcome::Interrupted);
+        assert!(!calls_log.exists(), "must not spawn wineserver when both are pre-set");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_wineserver_mid_wait_interrupt_kills_waiter_without_k_or_notice() {
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let srv = tmp.path().join("srv_block.sh");
+        let calls_log = tmp.path().join("calls.log");
+        let ready_pid = tmp.path().join("waiter.pid");
+        let _guard = KillPidFileGuard(ready_pid.clone());
+        write_executable(
+            &srv,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nif [ \"$1\" = \"-w\" ]; then\n  echo $$ > '{}'\n  exec sleep 30\nfi\nexit 0\n",
+                calls_log.display(),
+                ready_pid.display()
+            ),
+        );
+
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let trigger_flag = std::sync::Arc::clone(&flag);
+        let trigger_pid = ready_pid.clone();
+        let trigger = thread::spawn(move || {
+            let pid = wait_for_file(&trigger_pid, Duration::from_secs(5));
+            trigger_flag.store(true, Ordering::SeqCst);
+            pid.trim().to_string()
+        });
+
+        let notices = AtomicUsize::new(0);
+        let cb = || {
+            notices.fetch_add(1, Ordering::SeqCst);
+        };
+        let start = Instant::now();
+        let outcome = wait_wineserver(
+            &srv,
+            &[],
+            &[],
+            None,
+            Some(flag.as_ref()),
+            Some((Duration::from_secs(10), &cb)),
+        )
+        .expect("mid-wait interrupt");
+        let elapsed = start.elapsed();
+        let waiter_pid = trigger.join().expect("join trigger");
+
+        assert_eq!(outcome, WineserverWaitOutcome::Interrupted);
+        assert_eq!(notices.load(Ordering::SeqCst), 0);
+        assert!(elapsed < Duration::from_secs(5), "interrupt took too long: {elapsed:?}");
+
+        let alive = Command::new("/bin/kill")
+            .args(["-0", &waiter_pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(!alive, "waiter pid {waiter_pid} should have been killed");
+
+        let calls = fs::read_to_string(&calls_log).expect("read calls");
+        assert!(calls.contains("-w"), "calls: {calls}");
+        assert!(!calls.contains("-k"), "must never invoke -k: {calls}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_wineserver_mid_wait_timeout_notice_and_never_calls_k() {
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let srv = tmp.path().join("srv_hang.sh");
+        let calls_log = tmp.path().join("calls.log");
+        let ready_pid = tmp.path().join("waiter.pid");
+        let late_pid = tmp.path().join("late_waiter.pid");
+        let _guard1 = KillPidFileGuard(ready_pid.clone());
+        let _guard2 = KillPidFileGuard(late_pid.clone());
+        write_executable(
+            &srv,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nif [ \"$1\" = \"-w\" ]; then\n  echo $$ > \"$WAIT_PID_FILE\"\n  exec sleep 30\nfi\nexit 0\n",
+                calls_log.display()
+            ),
+        );
+
+        let is_dead = |pid: &str| {
+            !Command::new("/bin/kill")
+                .args(["-0", pid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+
+        let notices = AtomicUsize::new(0);
+        let cb = || {
+            notices.fetch_add(1, Ordering::SeqCst);
+        };
+        let env1 = vec![("WAIT_PID_FILE".to_string(), ready_pid.display().to_string())];
+        let start = Instant::now();
+        let outcome = wait_wineserver(
+            &srv,
+            &env1,
+            &[],
+            Some(Duration::from_secs(3)),
+            None,
+            Some((Duration::from_millis(400), &cb)),
+        )
+        .expect("mid-wait timeout");
+        let elapsed = start.elapsed();
+
+        assert_eq!(outcome, WineserverWaitOutcome::TimedOut);
+        assert_eq!(notices.load(Ordering::SeqCst), 1);
+        assert!(elapsed < Duration::from_secs(10), "timeout took too long: {elapsed:?}");
+
+        let waiter_pid = wait_for_file(&ready_pid, Duration::from_secs(1))
+            .trim()
+            .to_string();
+        assert!(is_dead(&waiter_pid), "waiter pid {waiter_pid} should have been killed");
+
+        // When notice delay exceeds timeout, callback must not fire and waiter must be killed.
+        let late_notices = AtomicUsize::new(0);
+        let late_cb = || {
+            late_notices.fetch_add(1, Ordering::SeqCst);
+        };
+        let env2 = vec![("WAIT_PID_FILE".to_string(), late_pid.display().to_string())];
+        let late_outcome = wait_wineserver(
+            &srv,
+            &env2,
+            &[],
+            Some(Duration::from_secs(2)),
+            None,
+            Some((Duration::from_secs(15), &late_cb)),
+        )
+        .expect("timeout before notice");
+        assert_eq!(late_outcome, WineserverWaitOutcome::TimedOut);
+        assert_eq!(late_notices.load(Ordering::SeqCst), 0);
+        let late_waiter_pid = wait_for_file(&late_pid, Duration::from_secs(1))
+            .trim()
+            .to_string();
+        assert!(
+            is_dead(&late_waiter_pid),
+            "late waiter pid {late_waiter_pid} should have been killed"
+        );
+
+        let calls = fs::read_to_string(&calls_log).expect("read calls");
+        assert!(calls.contains("-w"), "calls: {calls}");
+        assert!(!calls.contains("-k"), "must never invoke -k: {calls}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_wineserver_reaps_waiter_on_notice_panic() {
+        let tmp = TempDir::new().expect("tempdir");
+        let srv = tmp.path().join("srv_panic.sh");
+        let calls_log = tmp.path().join("calls.log");
+        let pid_file = tmp.path().join("panic_waiter.pid");
+        let _guard = KillPidFileGuard(pid_file.clone());
+        write_executable(
+            &srv,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nif [ \"$1\" = \"-w\" ]; then\n  echo $$ > '{}'\n  exec sleep 30\nfi\nexit 0\n",
+                calls_log.display(),
+                pid_file.display()
+            ),
+        );
+
+        let pid_for_cb = pid_file.clone();
+        let panic_cb = || {
+            let _ = wait_for_file(&pid_for_cb, Duration::from_secs(5));
+            panic!("boom from notice callback");
+        };
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wait_wineserver(
+                &srv,
+                &[],
+                &[],
+                None,
+                None,
+                Some((Duration::from_millis(50), &panic_cb)),
+            )
+        }));
+        assert!(result.is_err(), "expected notice callback panic to propagate");
+
+        let waiter_pid = wait_for_file(&pid_file, Duration::from_secs(1))
+            .trim()
+            .to_string();
+        let alive = Command::new("/bin/kill")
+            .args(["-0", &waiter_pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(!alive, "waiter pid {waiter_pid} should have been reaped by WaiterGuard");
+
+        let calls = fs::read_to_string(&calls_log).expect("read calls");
+        assert!(calls.contains("-w"), "calls: {calls}");
+        assert!(!calls.contains("-k"), "must never invoke -k: {calls}");
     }
 }
