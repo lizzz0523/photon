@@ -208,7 +208,8 @@ hud = true                              # 是否开启 Apple Metal Performance H
 
 [prefix]
 arch = "win64"                          # win64 | wow64（32 位游戏推荐使用 wow64）
-mode = "exclusive"                      # exclusive（退出回收 wineserver）| shared（超时不强杀）
+mode = "exclusive"                      # exclusive（退出回收 wineserver）| shared（超时/detach 不强杀）
+wait = "session"                        # 仅 shared 模式有效：session（等整个会话结束）| process（主进程退出后即返回）
 headless_safe = false                   # 默认 false；仅在自动化/CI 无头场景按需设为 true，开启后禁用崩溃弹窗与 mscoree/mshtml
 deps = []                               # 可选，init 时自动安装的 winetricks verb 列表
 
@@ -292,7 +293,7 @@ photon engine import d3dmetal --id gptk --path /path/to/game-porting-toolkit
 | | `photon recipe search [query]` | 搜索已缓存的社区配方索引 |
 | | `photon recipe apply <id> --game-dir <dir> [--source] [--force] [--no-proxy]` | 下载、校验 SHA256 并绑定到本地游戏目录 |
 | **容器与运行** | `photon init <recipe> [--skip-deps] [--recreate] [--from-prefix <game_id>[:<snapshot>]]` | 构建 CoW Overlay、初始化 Prefix；`--recreate` 按新配方重建并保留 `snapshots/`；`--from-prefix` 从已有前缀或快照 CoW 克隆独立前缀（可跨图形后端切换并自动清理旧后端 DLL；目标已存在时需配合 `--recreate`） |
-| | `photon run <recipe> [--hud\|--no-hud] [--debug <preset\|spec>] [--dry-run] [--timeout <s>] [--override-exe <exe>] [-- <args>...]` | 启动游戏并完整记录日志（`--debug` 预设：`dll`/`err`/`audio`/`all`；超时退出码 `124`，中断 `130`） |
+| | `photon run <recipe> [--hud\|--no-hud] [--debug <preset\|spec>] [--dry-run] [--timeout <s>] [--override-exe <exe>] [--detach] [-- <args>...]` | 启动游戏并完整记录日志（`--debug` 预设：`dll`/`err`/`audio`/`all`；`--detach` 仅限 `shared` 模式，主进程退出后不等待后台进程、非 `--debug` 时直写日志文件不镜像 `stdout`，且保留非零主进程退出码，仅 `0` 或 `Ctrl+C` detach 退出 `0`；超时退出码 `124`，中断 `130`） |
 | | `photon prefix rm <game_id>` | 删除游戏 Prefix 目录 |
 | | `photon prefix reset <game_id>` | 从 `base_prefix` 重置 Prefix（保留 `snapshots/`） |
 | **快照与依赖** | `photon prefix snapshot create <game_id> [--name] [--note]` | 创建 APFS CoW 快照 |

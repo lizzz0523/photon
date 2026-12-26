@@ -1379,6 +1379,7 @@ mod tests {
             prefix: PrefixConfig {
                 arch,
                 mode: PrefixMode::Exclusive,
+                wait: crate::recipe::PrefixWaitMode::Session,
                 headless_safe: true,
                 deps: Vec::new(),
             },

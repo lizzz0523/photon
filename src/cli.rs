@@ -102,6 +102,9 @@ enum Commands {
         /// Launch an alternate executable inside the recipe's prefix (e.g. Steam %command%)
         #[arg(long)]
         override_exe: Option<String>,
+        /// Return after the primary process exits without waiting for surviving shared-prefix processes (shared mode only)
+        #[arg(long)]
+        detach: bool,
         /// Extra arguments appended to the launched executable (after `--`)
         #[arg(last = true)]
         extra_args: Vec<String>,
@@ -778,6 +781,7 @@ pub fn run() -> Result<()> {
             dry_run,
             timeout,
             override_exe,
+            detach,
             extra_args,
         } => {
             let paths = PhotonPaths::resolve()?;
@@ -798,6 +802,7 @@ pub fn run() -> Result<()> {
                     dry_run,
                     timeout_secs: timeout,
                     override_exe,
+                    detach,
                     extra_args,
                 },
             )?;
@@ -1078,14 +1083,24 @@ fn finalize_run_result(
         );
     }
     if result.detached {
-        return (
-            Some(format!(
-                "photon run detached: shared prefix session still running (primary exit={}, log={})",
-                result.exit_code,
-                result.log_file.display()
-            )),
-            Ok(()),
+        let msg = format!(
+            "photon run detached: shared prefix session still running (primary exit={}, log={})",
+            result.exit_code,
+            result.log_file.display()
         );
+        let outcome = if result.user_detached || result.exit_code == 0 {
+            Ok(())
+        } else {
+            Err(PhotonError::ExitStatus {
+                code: result.exit_code,
+                details: format!(
+                    "run {game_id} failed with exit code {} (shared prefix still running; log: {})",
+                    result.exit_code,
+                    result.log_file.display()
+                ),
+            })
+        };
+        return (Some(msg), outcome);
     }
     let msg = format!(
         "photon run finished: exit={} log={}",
@@ -1282,6 +1297,7 @@ mod tests {
             "15",
             "--override-exe",
             r"C:\Launcher.exe",
+            "--detach",
             "--",
             "--arg1",
         ])
@@ -1293,6 +1309,7 @@ mod tests {
                 no_hud,
                 timeout,
                 override_exe,
+                detach,
                 extra_args,
                 ..
             } => {
@@ -1300,6 +1317,7 @@ mod tests {
                 assert!(no_hud);
                 assert_eq!(timeout, Some(15));
                 assert_eq!(override_exe.as_deref(), Some(r"C:\Launcher.exe"));
+                assert!(detach);
                 assert_eq!(extra_args, vec!["--arg1"]);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -1468,6 +1486,7 @@ mod tests {
             timed_out: false,
             interrupted: false,
             detached: false,
+            user_detached: false,
             log_file: log.clone(),
             dry_run: true,
         };
@@ -1482,6 +1501,7 @@ mod tests {
                 timed_out: false,
                 interrupted: true,
                 detached,
+                user_detached: false,
                 log_file: log.clone(),
                 dry_run: false,
             };
@@ -1508,6 +1528,7 @@ mod tests {
                 timed_out: true,
                 interrupted: false,
                 detached,
+                user_detached: false,
                 log_file: log.clone(),
                 dry_run: false,
             };
@@ -1528,20 +1549,66 @@ mod tests {
             }
         }
 
-        // detached with non-zero primary exit -> Ok(())
-        let detached = RunResult {
+        // user-initiated Ctrl+C detach with non-zero primary exit -> Ok(())
+        let user_detached = RunResult {
             exit_code: 42,
             timed_out: false,
             interrupted: false,
             detached: true,
+            user_detached: true,
             log_file: log.clone(),
             dry_run: false,
         };
-        let (msg, res) = finalize_run_result("steam", None, &detached);
+        let (msg, res) = finalize_run_result("steam", None, &user_detached);
         assert!(res.is_ok());
         assert_eq!(
             msg.as_deref(),
             Some("photon run detached: shared prefix session still running (primary exit=42, log=/tmp/game.log)")
+        );
+
+        // process-mode / --detach with non-zero primary exit -> Err(ExitStatus { code: 42 })
+        let process_detached_fail = RunResult {
+            exit_code: 42,
+            timed_out: false,
+            interrupted: false,
+            detached: true,
+            user_detached: false,
+            log_file: log.clone(),
+            dry_run: false,
+        };
+        let (msg, res) = finalize_run_result("steam", None, &process_detached_fail);
+        assert_eq!(
+            msg.as_deref(),
+            Some("photon run detached: shared prefix session still running (primary exit=42, log=/tmp/game.log)")
+        );
+        match res.expect_err("non-zero process-mode detach must propagate exit code") {
+            PhotonError::ExitStatus { code, details } => {
+                assert_eq!(code, 42);
+                assert!(details.contains("steam"), "details: {details}");
+                assert!(
+                    details.contains("shared prefix still running"),
+                    "details: {details}"
+                );
+                assert!(details.contains("/tmp/game.log"), "details: {details}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // process-mode / --detach with exit code 0 -> Ok(())
+        let process_detached_ok = RunResult {
+            exit_code: 0,
+            timed_out: false,
+            interrupted: false,
+            detached: true,
+            user_detached: false,
+            log_file: log.clone(),
+            dry_run: false,
+        };
+        let (msg, res) = finalize_run_result("steam", None, &process_detached_ok);
+        assert!(res.is_ok());
+        assert_eq!(
+            msg.as_deref(),
+            Some("photon run detached: shared prefix session still running (primary exit=0, log=/tmp/game.log)")
         );
 
         // normal exit 0 -> Ok(())
@@ -1550,6 +1617,7 @@ mod tests {
             timed_out: false,
             interrupted: false,
             detached: false,
+            user_detached: false,
             log_file: log.clone(),
             dry_run: false,
         };
@@ -1566,6 +1634,7 @@ mod tests {
             timed_out: false,
             interrupted: false,
             detached: false,
+            user_detached: false,
             log_file: log,
             dry_run: false,
         };

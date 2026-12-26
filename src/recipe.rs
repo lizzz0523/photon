@@ -112,6 +112,8 @@ pub(crate) struct PrefixConfig {
     #[serde(default)]
     pub(crate) mode: PrefixMode,
     #[serde(default)]
+    pub(crate) wait: PrefixWaitMode,
+    #[serde(default)]
     pub(crate) headless_safe: bool,
     #[serde(default)]
     pub(crate) deps: Vec<String>,
@@ -147,6 +149,23 @@ impl PrefixMode {
         match self {
             Self::Exclusive => "exclusive",
             Self::Shared => "shared",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum PrefixWaitMode {
+    #[default]
+    Session,
+    Process,
+}
+
+impl PrefixWaitMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Process => "process",
         }
     }
 }
@@ -278,6 +297,14 @@ impl Recipe {
 
         for dep in &self.prefix.deps {
             validate_dep_name(dep)?;
+        }
+
+        if self.prefix.mode == PrefixMode::Exclusive && self.prefix.wait == PrefixWaitMode::Process
+        {
+            return Err(PhotonError::InvalidRecipe(
+                "[prefix].wait = \"process\" is only valid when [prefix].mode = \"shared\""
+                    .to_string(),
+            ));
         }
 
         Ok(())
@@ -747,5 +774,97 @@ backend = "builtin"
                 "expected invalid dep error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn validates_prefix_wait_mode() {
+        let default_toml = r#"
+schema_version = 1
+[game]
+id = "demo"
+exe = "demo.exe"
+[engine]
+wine = "mock-wine"
+[graphics]
+backend = "builtin"
+"#;
+        let default_recipe = Recipe::parse_toml(default_toml).expect("default recipe");
+        assert_eq!(default_recipe.prefix.wait, PrefixWaitMode::Session);
+
+        let shared_process_toml = r#"
+schema_version = 1
+[game]
+id = "steam"
+exe = "steam.exe"
+[engine]
+wine = "mock-wine"
+[graphics]
+backend = "builtin"
+[prefix]
+mode = "shared"
+wait = "process"
+"#;
+        let shared_recipe =
+            Recipe::parse_toml(shared_process_toml).expect("shared + process should parse");
+        assert_eq!(shared_recipe.prefix.mode, PrefixMode::Shared);
+        assert_eq!(shared_recipe.prefix.wait, PrefixWaitMode::Process);
+        assert_eq!(shared_recipe.prefix.wait.as_str(), "process");
+        assert_eq!(PrefixWaitMode::Session.as_str(), "session");
+
+        let exclusive_process_toml = r#"
+schema_version = 1
+[game]
+id = "demo"
+exe = "demo.exe"
+[engine]
+wine = "mock-wine"
+[graphics]
+backend = "builtin"
+[prefix]
+mode = "exclusive"
+wait = "process"
+"#;
+        let err =
+            Recipe::parse_toml(exclusive_process_toml).expect_err("exclusive + process must fail");
+        assert!(
+            matches!(err, PhotonError::InvalidRecipe(ref m) if m.contains("[prefix].wait = \"process\"") && m.contains("shared")),
+            "unexpected error: {err:?}"
+        );
+
+        let exclusive_session_toml = r#"
+schema_version = 1
+[game]
+id = "demo"
+exe = "demo.exe"
+[engine]
+wine = "mock-wine"
+[graphics]
+backend = "builtin"
+[prefix]
+mode = "exclusive"
+wait = "session"
+"#;
+        let exclusive_session =
+            Recipe::parse_toml(exclusive_session_toml).expect("exclusive + session should parse");
+        assert_eq!(exclusive_session.prefix.mode, PrefixMode::Exclusive);
+        assert_eq!(exclusive_session.prefix.wait, PrefixWaitMode::Session);
+
+        let bogus_wait_toml = r#"
+schema_version = 1
+[game]
+id = "demo"
+exe = "demo.exe"
+[engine]
+wine = "mock-wine"
+[graphics]
+backend = "builtin"
+[prefix]
+mode = "shared"
+wait = "bogus"
+"#;
+        assert!(matches!(
+            Recipe::parse_toml(bogus_wait_toml),
+            Err(PhotonError::InvalidRecipe(_))
+        ));
     }
 }

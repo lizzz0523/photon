@@ -1548,3 +1548,99 @@ fn cli_lists_and_shows_help_for_tui_command() {
         String::from_utf8_lossy(&bad_val.stderr)
     );
 }
+
+#[test]
+fn cli_run_detach_flag_help_and_dry_run_validation() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("photon-home");
+
+    let run_help = photon_cmd(&home).args(["run", "--help"]).output().unwrap();
+    assert!(run_help.status.success());
+    let run_help_txt = String::from_utf8_lossy(&run_help.stdout);
+    assert!(run_help_txt.contains("--detach"), "stdout: {run_help_txt}");
+
+    // Register a mock builtin-compatible Wine engine
+    let mock_wine = tmp.path().join("mock-wine-src");
+    fs::create_dir_all(mock_wine.join("bin")).unwrap();
+    fs::write(mock_wine.join("bin/wine"), b"wine").unwrap();
+    fs::write(mock_wine.join("bin/wineserver"), b"srv").unwrap();
+    assert!(
+        photon_cmd(&home)
+            .args(["engine", "register", "wine", "--id", "mock-wine", "--path"])
+            .arg(&mock_wine)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let excl_recipe = tmp.path().join("exclusive.toml");
+    fs::write(
+        &excl_recipe,
+        r#"
+schema_version = 1
+[game]
+id = "excl-demo"
+exe = "demo.exe"
+[engine]
+wine = "mock-wine"
+[graphics]
+backend = "builtin"
+[prefix]
+mode = "exclusive"
+"#,
+    )
+    .unwrap();
+
+    let excl_out = photon_cmd(&home)
+        .args(["run"])
+        .arg(&excl_recipe)
+        .args(["--detach", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!excl_out.status.success());
+    let excl_err = String::from_utf8_lossy(&excl_out.stderr);
+    assert!(
+        excl_err.contains("--detach") && excl_err.contains("shared"),
+        "stderr: {excl_err}"
+    );
+
+    let shared_recipe = tmp.path().join("shared.toml");
+    fs::write(
+        &shared_recipe,
+        r#"
+schema_version = 1
+[game]
+id = "shared-demo"
+exe = "steam.exe"
+[engine]
+wine = "mock-wine"
+[graphics]
+backend = "builtin"
+[prefix]
+mode = "shared"
+"#,
+    )
+    .unwrap();
+
+    let shared_out = photon_cmd(&home)
+        .args(["run"])
+        .arg(&shared_recipe)
+        .args(["--detach", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        shared_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&shared_out.stderr)
+    );
+    let shared_stdout = String::from_utf8_lossy(&shared_out.stdout);
+    assert!(
+        shared_stdout.contains("prefix_mode:   shared\n"),
+        "stdout: {shared_stdout}"
+    );
+    assert!(
+        shared_stdout.contains("prefix_wait:   process\n"),
+        "stdout: {shared_stdout}"
+    );
+}
