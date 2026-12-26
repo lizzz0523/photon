@@ -43,3 +43,14 @@ tags = ["dx12", "d3dmetal", "64bit", "steam", "puzzle", "gptk3"]
 wine = "sikarugir-10.0_8"
 backend = "d3dmetal"
 arch = "wow64"
+
+[[entries]]
+id = "moncage"
+name = "Moncage"
+category = "game"
+path = "games/moncage.toml"
+sha256 = "d9b14a7059464b28f0f3f1d9b55209f85758044110709baa69009c19c5cdf284"
+tags = ["dx11", "dxmt", "64bit", "steam", "puzzle", "unity"]
+wine = "sikarugir-10.0_8"
+backend = "dxmt"
+arch = "wow64"
