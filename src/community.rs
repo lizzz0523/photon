@@ -762,7 +762,7 @@ mod tests {
     fn repo_own_recipes_directory_passes_validate_all() {
         let repo_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("recipes");
         let report = validate_recipes_repo(&repo_dir).expect("recipes/ must be valid");
-        assert_eq!(report.entry_count, 4);
+        assert_eq!(report.entry_count, 5);
         assert!(
             report
                 .validated_ids
@@ -775,6 +775,7 @@ mod tests {
                 .validated_ids
                 .contains(&"order-of-the-sinking-star".to_string())
         );
+        assert!(report.validated_ids.contains(&"moncage".to_string()));
     }
 
     #[test]
@@ -796,7 +797,7 @@ mod tests {
         let repo_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("recipes");
 
         let index = sync_index(&paths, repo_dir.to_str().unwrap(), false).unwrap();
-        assert_eq!(index.entries.len(), 4);
+        assert_eq!(index.entries.len(), 5);
 
         let hits = search_index(&index, Some("wow64"));
         assert_eq!(hits.len(), 1);
